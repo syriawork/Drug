@@ -337,3 +337,27 @@ Electron Main → Firebase Auth REST → Firebase ID token → Firestore REST �
 
 
 
+
+---
+
+## 12. إضافات النسخ الاحتياطي المحلي (2026-11-22)
+
+أُضيفت إلى `FirestoreRestClient` واجهات **قراءة/كتابة خام** لا تغيّر أي سلوك قائم، وتستخدمها حزمة
+`electron/backup/` فقط:
+
+| العنصر | الغرض |
+|---|---|
+| `beginTransaction({ readOnly: true })` | معاملة قراءة فقط تُستخدم لقراءة كل المجموعات في لحظة واحدة ثم `rollback` |
+| `runQueryRaw(collection, { transaction, limit })` | استعلام يعيد `fields` الخام كما أرسلها الخادم، مع `readTime` |
+| `batchGetRawDocuments(paths)` | قراءة مستندات محددة بصيغتها الخام |
+| `commitRawWrites(requests)` | كتابة مستندات خام: إنشاء بشرط `exists:false` أو استبدال كامل عند تأكيد صريح |
+| `toRawDocument` / `RawFirestoreDocument` | تمثيل موحّد للمستند الخام |
+
+ضمانات لا تتغير: كل الطلبات تمر عبر `assertSafeRelativePath`، وتُبنى عناوين URL بترميز كل مقطع
+(`encodeURIComponent`)، والكتابة تُقيَّم على الخادم مقابل Security Rules. لا يوجد أي تجاوز للقواعد
+في كود التطبيق؛ الاختبار على المحاكي يستخدم تجاوز المحاكي الموثّق (`Bearer owner`) كبيانات تجهيز
+محلية فقط، كما في بقية مختبر Stage 3.
+
+تحقّق التحقق من صحة مسارات المستندات وفق عقد Firestore نفسه: يُسمح باليونيكود و`:` (معرّفات
+`orderSubmissions` هي `<uid>:<requestId>`)، وتُرفض `/` والفراغات ومحارف URL و`.` و`..` و`__...__`.
+سبب التعديل: الاختبار الشامل على المحاكي كشف أن معرّف مستند يحتوي `:` كان يُرفض أثناء الاستعادة.

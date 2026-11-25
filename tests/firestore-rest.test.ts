@@ -188,8 +188,12 @@ describe('firestore rest configuration', () => {
   it('validates relative paths to keep URL building injection-free', () => {
     assert.doesNotThrow(() => assertSafeRelativePath('users/uid-1'));
     assert.doesNotThrow(() => assertSafeRelativePath('orders/2026/order-1'));
+    // Real application ids: orderSubmissions uses `<uid>:<requestId>`, and
+    // Firestore ids may carry Unicode.
+    assert.doesNotThrow(() => assertSafeRelativePath('orderSubmissions/uid-1:backup-key-1'));
+    assert.doesNotThrow(() => assertSafeRelativePath('medicines/دواء-1'));
 
-    for (const invalidPath of ['', '   ', '../users', 'users/../x', 'users//x', 'users/uid 1', 'users/uid?x=1']) {
+    for (const invalidPath of ['', '   ', '../users', 'users/../x', 'users//x', 'users/uid 1', 'users/uid?x=1', 'users/__reserved__']) {
       assert.throws(() => assertSafeRelativePath(invalidPath), FirestoreConfigError, `accepted: ${invalidPath}`);
     }
   });

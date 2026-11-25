@@ -62,6 +62,21 @@ export const IPC_CHANNELS = {
   // the same transaction, so a renderer could not ask for a receipt without its
   // audit trail even if it wanted to.
   medicinesAddInboundStock: 'drug-manager:medicines:add-inbound-stock',
+
+  // ------------------------------------------------------------------ backups
+  //
+  // LOCAL backup and restore. Every channel below is administrator-only and is
+  // enforced in the Main process, not by hiding the UI. The payloads name a
+  // backup id and (for configuration) a directory; the renderer can never name a
+  // key, a document, a collection or a checksum.
+  backupStatus: 'drug-manager:backup:status',
+  backupConfigure: 'drug-manager:backup:configure',
+  backupChooseDirectory: 'drug-manager:backup:choose-directory',
+  backupRun: 'drug-manager:backup:run',
+  backupVerify: 'drug-manager:backup:verify',
+  backupRestorePreview: 'drug-manager:backup:restore-preview',
+  backupRestore: 'drug-manager:backup:restore',
+  backupEvaluateSchedule: 'drug-manager:backup:evaluate-schedule',
 } as const;
 
 export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];

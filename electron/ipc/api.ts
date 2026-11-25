@@ -20,7 +20,7 @@
 import { IPC_CHANNELS } from './channels';
 
 /** Version of the renderer-facing API surface. Must be bumped when the contract changes. */
-export const DRUG_MANAGER_API_VERSION = '0.4.0';
+export const DRUG_MANAGER_API_VERSION = '0.5.0';
 
 /** Minimal shape of `ipcRenderer.invoke`. */
 export type InvokeFunction = (channel: string, ...args: readonly unknown[]) => Promise<unknown>;
@@ -118,6 +118,44 @@ export function createDrugManagerApi(invoke: InvokeFunction): DrugManagerApi {
       get: async (): Promise<ApplicationResult<AppSettingsView>> => {
         const response = await invoke(IPC_CHANNELS.settingsGet);
         return response as ApplicationResult<AppSettingsView>;
+      },
+    },
+    // LOCAL backup and restore. Administrator-only in Main; the bridge only
+    // forwards a backup id and (for configuration) a directory.
+    backup: {
+      getStatus: async (): Promise<BackupOperationResult<BackupStatusView>> => {
+        const response = await invoke(IPC_CHANNELS.backupStatus);
+        return response as BackupOperationResult<BackupStatusView>;
+      },
+      configure: async (input: ConfigureBackupInput): Promise<BackupOperationResult<BackupStatusView>> => {
+        const response = await invoke(IPC_CHANNELS.backupConfigure, input);
+        return response as BackupOperationResult<BackupStatusView>;
+      },
+      chooseDirectory: async (): Promise<BackupOperationResult<string | null>> => {
+        const response = await invoke(IPC_CHANNELS.backupChooseDirectory);
+        return response as BackupOperationResult<string | null>;
+      },
+      run: async (): Promise<BackupOperationResult<BackupRunView>> => {
+        const response = await invoke(IPC_CHANNELS.backupRun);
+        return response as BackupOperationResult<BackupRunView>;
+      },
+      verify: async (input: BackupReferenceInput): Promise<BackupOperationResult<RestorePreviewView>> => {
+        const response = await invoke(IPC_CHANNELS.backupVerify, input);
+        return response as BackupOperationResult<RestorePreviewView>;
+      },
+      previewRestore: async (
+        input: BackupReferenceInput,
+      ): Promise<BackupOperationResult<RestorePreviewView>> => {
+        const response = await invoke(IPC_CHANNELS.backupRestorePreview, input);
+        return response as BackupOperationResult<RestorePreviewView>;
+      },
+      restore: async (input: RestoreBackupInput): Promise<BackupOperationResult<RestoreReportView>> => {
+        const response = await invoke(IPC_CHANNELS.backupRestore, input);
+        return response as BackupOperationResult<RestoreReportView>;
+      },
+      evaluateSchedule: async (): Promise<BackupOperationResult<string>> => {
+        const response = await invoke(IPC_CHANNELS.backupEvaluateSchedule);
+        return response as BackupOperationResult<string>;
       },
     },
     // Stage 14: the READ-ONLY inventory movement audit trail.

@@ -30,7 +30,7 @@ import { contextBridge, ipcRenderer } from 'electron';
  * the copies cannot drift apart.
  */
 
-const DRUG_MANAGER_API_VERSION = '0.4.0';
+const DRUG_MANAGER_API_VERSION = '0.5.0';
 const APP_STATUS_CHANNEL = 'drug-manager:app-status';
 const AUTH_SIGN_IN_CHANNEL = 'drug-manager:auth:sign-in';
 const AUTH_SIGN_OUT_CHANNEL = 'drug-manager:auth:sign-out';
@@ -52,6 +52,14 @@ const ORDERS_MY_HISTORY_CHANNEL = 'drug-manager:orders:my-history';
 const STOCK_LOGS_LIST_CHANNEL = 'drug-manager:stock-logs:list';
 const STOCK_LOGS_LIST_BY_ORDER_CHANNEL = 'drug-manager:stock-logs:list-by-order';
 const MEDICINES_ADD_INBOUND_STOCK_CHANNEL = 'drug-manager:medicines:add-inbound-stock';
+const BACKUP_STATUS_CHANNEL = 'drug-manager:backup:status';
+const BACKUP_CONFIGURE_CHANNEL = 'drug-manager:backup:configure';
+const BACKUP_CHOOSE_DIRECTORY_CHANNEL = 'drug-manager:backup:choose-directory';
+const BACKUP_RUN_CHANNEL = 'drug-manager:backup:run';
+const BACKUP_VERIFY_CHANNEL = 'drug-manager:backup:verify';
+const BACKUP_RESTORE_PREVIEW_CHANNEL = 'drug-manager:backup:restore-preview';
+const BACKUP_RESTORE_CHANNEL = 'drug-manager:backup:restore';
+const BACKUP_EVALUATE_SCHEDULE_CHANNEL = 'drug-manager:backup:evaluate-schedule';
 
 const drugManagerApi: DrugManagerApi = deepFreeze({
   apiVersion: DRUG_MANAGER_API_VERSION,
@@ -134,6 +142,45 @@ const drugManagerApi: DrugManagerApi = deepFreeze({
     get: async (): Promise<ApplicationResult<AppSettingsView>> => {
       const response = await ipcRenderer.invoke(SETTINGS_GET_CHANNEL);
       return response as ApplicationResult<AppSettingsView>;
+    },
+  },
+  // LOCAL backup and restore. The renderer can name a backup id and a directory;
+  // it cannot name a key, a document, a collection or a checksum. Main re-checks
+  // that the caller is an approved administrator on every one of these.
+  backup: {
+    getStatus: async (): Promise<BackupOperationResult<BackupStatusView>> => {
+      const response = await ipcRenderer.invoke(BACKUP_STATUS_CHANNEL);
+      return response as BackupOperationResult<BackupStatusView>;
+    },
+    configure: async (input: ConfigureBackupInput): Promise<BackupOperationResult<BackupStatusView>> => {
+      const response = await ipcRenderer.invoke(BACKUP_CONFIGURE_CHANNEL, input);
+      return response as BackupOperationResult<BackupStatusView>;
+    },
+    chooseDirectory: async (): Promise<BackupOperationResult<string | null>> => {
+      const response = await ipcRenderer.invoke(BACKUP_CHOOSE_DIRECTORY_CHANNEL);
+      return response as BackupOperationResult<string | null>;
+    },
+    run: async (): Promise<BackupOperationResult<BackupRunView>> => {
+      const response = await ipcRenderer.invoke(BACKUP_RUN_CHANNEL);
+      return response as BackupOperationResult<BackupRunView>;
+    },
+    verify: async (input: BackupReferenceInput): Promise<BackupOperationResult<RestorePreviewView>> => {
+      const response = await ipcRenderer.invoke(BACKUP_VERIFY_CHANNEL, input);
+      return response as BackupOperationResult<RestorePreviewView>;
+    },
+    previewRestore: async (
+      input: BackupReferenceInput,
+    ): Promise<BackupOperationResult<RestorePreviewView>> => {
+      const response = await ipcRenderer.invoke(BACKUP_RESTORE_PREVIEW_CHANNEL, input);
+      return response as BackupOperationResult<RestorePreviewView>;
+    },
+    restore: async (input: RestoreBackupInput): Promise<BackupOperationResult<RestoreReportView>> => {
+      const response = await ipcRenderer.invoke(BACKUP_RESTORE_CHANNEL, input);
+      return response as BackupOperationResult<RestoreReportView>;
+    },
+    evaluateSchedule: async (): Promise<BackupOperationResult<string>> => {
+      const response = await ipcRenderer.invoke(BACKUP_EVALUATE_SCHEDULE_CHANNEL);
+      return response as BackupOperationResult<string>;
     },
   },
   // Stage 14: the READ-ONLY inventory movement audit trail. It takes NO argument

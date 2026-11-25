@@ -163,6 +163,11 @@
                 <span class="nav-item-text">الإعدادات</span>
               </button>
             </li>
+            <li>
+              <button class="nav-item" type="button" data-view="backup">
+                <span class="nav-item-text">النسخ الاحتياطي</span>
+              </button>
+            </li>
           </ul>
         </nav>
 
@@ -694,6 +699,116 @@
             <p class="panel-note">
               لا تُنفَّذ أي عملية بيانات من هذا القسم حالياً.
             </p>
+          </section>
+          <!-- ===================== LOCAL BACKUP AND RESTORE =====================
+               Administrator-only, enforced in Main. This page can NAME a backup
+               and a directory; it cannot name a key, a document or a checksum.
+               The key never crosses this bridge. -->
+          <section class="panel" id="backup-view" hidden>
+            <div class="panel-head">
+              <h3 class="panel-title">النسخ الاحتياطي والاستعادة (محلي)</h3>
+              <button class="button button-ghost" id="backup-refresh" type="button">تحديث</button>
+            </div>
+            <p class="panel-lead">
+              نسخة محلية مشفّرة على هذا الجهاز. لا تُرفع إلى Google ولا تُستهلك أي خدمة مدفوعة.
+              الاستعادة تتطلب صلاحية مدير النظام وتأكيدًا صريحًا، وتأخذ نسخة حماية قبل أي كتابة.
+            </p>
+
+            <div class="users-state" id="backup-state" data-view-state="idle" aria-live="polite">
+              <p class="users-state-message" id="backup-state-message"></p>
+            </div>
+
+            <dl class="detail-list">
+              <div class="detail-row">
+                <dt>مفتاح التشفير</dt>
+                <dd id="backup-key-state">—</dd>
+              </div>
+              <div class="detail-row">
+                <dt>آخر نسخة مكتملة</dt>
+                <dd id="backup-last-complete">—</dd>
+              </div>
+              <div class="detail-row">
+                <dt>حالة الاستعادة</dt>
+                <dd id="backup-restore-state">—</dd>
+              </div>
+            </dl>
+
+            <h4 class="user-dialog-subtitle">إعدادات النسخ</h4>
+
+            <div class="field">
+              <label class="field-label" for="backup-primary-path">المسار الأساسي</label>
+              <input class="field-input" id="backup-primary-path" type="text" readonly />
+              <button class="button button-ghost" id="backup-choose-primary" type="button">اختيار مجلد</button>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="backup-secondary-path">مسار ثانٍ (قرص خارجي)</label>
+              <input class="field-input" id="backup-secondary-path" type="text" readonly />
+              <button class="button button-ghost" id="backup-choose-secondary" type="button">اختيار مجلد</button>
+              <button class="button button-ghost" id="backup-clear-secondary" type="button">إزالة المسار الثاني</button>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="backup-retention">عدد النسخ المحفوظة (30 على الأقل)</label>
+              <input class="field-input" id="backup-retention" type="number" min="30" max="400" step="1" />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="backup-daily-hour">ساعة النسخ اليومي (0-23)</label>
+              <input class="field-input" id="backup-daily-hour" type="number" min="0" max="23" step="1" />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="backup-automatic">النسخ اليومي التلقائي</label>
+              <input id="backup-automatic" type="checkbox" />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="backup-auth-path">ملف بيانات حسابات Firebase Auth (اختياري، منقّح فقط)</label>
+              <input class="field-input" id="backup-auth-path" type="text" placeholder="auth-metadata.json" />
+            </div>
+
+            <button class="button button-primary" id="backup-save" type="button">حفظ الإعدادات</button>
+            <button class="button button-primary" id="backup-run" type="button">إنشاء نسخة الآن</button>
+
+            <h4 class="user-dialog-subtitle">النسخ الموجودة</h4>
+            <div class="field">
+              <label class="field-label" for="backup-select">اختر نسخة</label>
+              <select class="field-input" id="backup-select">
+                <option value="">لا توجد نسخ</option>
+              </select>
+            </div>
+            <button class="button button-ghost" id="backup-verify" type="button" disabled>تحقق من النسخة</button>
+            <button class="button button-ghost" id="backup-preview" type="button" disabled>معاينة الاستعادة</button>
+
+            <section class="users-state" id="backup-preview-panel" data-view-state="idle" hidden aria-live="polite">
+              <p class="users-state-message" id="backup-preview-summary"></p>
+              <ul id="backup-preview-problems"></ul>
+              <p class="users-state-message" id="backup-preview-consistency"></p>
+            </section>
+
+            <h4 class="user-dialog-subtitle">استعادة</h4>
+            <p class="user-dialog-note">
+              الاستعادة لا تحذف أي مستند. المستندات المختلفة لا تُستبدل إلا بعد تأكيد صريح.
+              لا تُستعاد حسابات Firebase Auth تلقائيًا، ولا تُعدَّل سجلات عملية هذا الجهاز.
+            </p>
+            <div class="field">
+              <label class="field-label" for="backup-confirm-token">اكتب معرّف النسخة للتأكيد</label>
+              <input class="field-input" id="backup-confirm-token" type="text" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="backup-overwrite">استبدال المستندات المختلفة (خطِر)</label>
+              <input id="backup-overwrite" type="checkbox" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="backup-resume">استئناف استعادة سابقة غير مكتملة</label>
+              <input id="backup-resume" type="checkbox" />
+            </div>
+            <button class="button button-primary" id="backup-restore" type="button" disabled>تنفيذ الاستعادة</button>
+
+            <div class="users-state" id="backup-result" data-view-state="idle" aria-live="polite">
+              <p class="users-state-message" id="backup-result-message"></p>
+            </div>
           </section>
         </main>
       </div>

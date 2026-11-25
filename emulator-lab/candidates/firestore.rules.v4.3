@@ -1,0 +1,295 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==========================================================================
+    // V4.3 CANDIDATE  (not deployed; the Phase 0 candidate and the frozen
+    // deployed fixture are untouched and remain the parity baseline)
+    //
+    // V4.3 is the Phase 0 text plus the employee-identity corrections:
+    //   * `users` create carries the exact approved schema and a valid employee
+    //     id; `users` delete is refused for EVERYONE (account deletion is
+    //     disabled in this stage, and there is no tombstone/`deleted_accounts`
+    //     path at all);
+    //   * `uid` is immutable and, when present, must equal the document id -
+    //     for owner, manager and administrator writes alike. A legacy profile
+    //     WITHOUT `uid` stays valid and its absent key stays absent;
+    //   * `employeeId` is immutable once present and is never introduced into a
+    //     profile that does not have one;
+    //   * administrative writes are allow-listed and value-checked, while still
+    //     accepting legacy profiles that omit `hasException` or `uid`;
+    //   * `employee_ids` is unreadable, immutable and undeletable by every
+    //     client, including administrators. A reservation may only be created
+    //     together with (or for) the profile it names: the reservation's
+    //     `employeeId` and `uid` must equal the post-commit profile's.
+    //
+    // RESERVATION KEY (binding owner decision)
+    // The canonical reservation id stays `base64url(SHA-256(employeeId))`, as
+    // produced by `functions/src/profile/employee-id.ts`. Firestore Rules
+    // cannot compute SHA-256 and this project deploys no server function
+    // (Spark), so a rule CANNOT derive `employee_ids/{hash}` from the
+    // employeeId in a `users` create. What the rules therefore enforce is the
+    // direction that IS expressible: a reservation can never be created for a
+    // profile that disagrees with it. A profile created without its reservation
+    // is still possible from a hostile client; `restore-integrity.ts` reports
+    // it (`employeeId ... has no uniqueness reservation`) and the trusted
+    // `createUserProfile` path creates both in one transaction. This residual
+    // gap is documented in the V4.3 report, not hidden.
+    // ==========================================================================
+
+    // --- Helper Functions ---
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function getUserData() {
+      // Fetch user document from the 'users' collection
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasUserDocument() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    // ADMINISTRATOR: user-account management only (Phase 0 role split).
+    function isAdmin() {
+      return hasUserDocument() && getUserData().role == 'admin';
+    }
+
+    // MANAGER: the operational workflows (inventory, orders, stock movements,
+    // order requests, settings) stay open to an assistant. This is NOT a
+    // user-administration capability.
+    function isManager() {
+      return hasUserDocument() &&
+             (getUserData().role == 'admin' || getUserData().role == 'assistant');
+    }
+
+    function isApproved() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             getUserData().status == 'approved';
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // --- V4.3 identity helpers ------------------------------------------------
+
+    // The employee id contract of `parseEmployeeId`: a non-empty string of at
+    // most 64 characters with no leading/trailing whitespace. Case-sensitive,
+    // never normalised. (Rules cannot test for control characters, so the
+    // emulator-validated contract and the integrity checker cover that part.)
+    function isEmployeeIdValue(value) {
+      return value is string &&
+             value.size() > 0 &&
+             value.size() <= 64 &&
+             value.matches('^\\S(.*\\S)?$');
+    }
+
+    function isNameValue(value) {
+      return value is string && value.size() > 0 && value.size() <= 120;
+    }
+
+    // `uid` is immutable and, when the profile HAS one, it must equal the
+    // document id. An absent `uid` (legacy profile) stays absent: presence is
+    // preserved in both directions.
+    function uidIsImmutable(userId) {
+      return ((('uid' in resource.data) &&
+               ('uid' in request.resource.data) &&
+               request.resource.data.uid == resource.data.uid) ||
+              (!('uid' in resource.data) && !('uid' in request.resource.data))) &&
+             (!('uid' in request.resource.data) || request.resource.data.uid == userId);
+    }
+
+    // `employeeId` is immutable once present, and an absent one is never
+    // invented by an update.
+    function employeeIdIsImmutable() {
+      return ((('employeeId' in resource.data) &&
+               ('employeeId' in request.resource.data) &&
+               request.resource.data.employeeId == resource.data.employeeId) ||
+              (!('employeeId' in resource.data) && !('employeeId' in request.resource.data))) &&
+             (!('employeeId' in request.resource.data) ||
+              isEmployeeIdValue(request.resource.data.employeeId));
+    }
+
+    // A field may be changed but never DELETED. `hasOnly` allows a removal
+    // (the key would simply be absent from the after-state), so presence is
+    // compared explicitly.
+    function fieldIsPreserved(field) {
+      return (!(field in resource.data) || (field in request.resource.data));
+    }
+
+    // ADMINISTRATION: only account fields, only valid values, never identity.
+    // Legacy profiles that omit `hasException` (or `name`) stay updatable; the
+    // write may not delete a field the profile already has.
+    function adminUpdateIsValid(userId) {
+      return request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['name', 'role', 'status', 'hasException']) &&
+             uidIsImmutable(userId) &&
+             employeeIdIsImmutable() &&
+             fieldIsPreserved('name') &&
+             fieldIsPreserved('role') &&
+             fieldIsPreserved('status') &&
+             fieldIsPreserved('hasException') &&
+             (!('name' in request.resource.data) || isNameValue(request.resource.data.name)) &&
+             (!('role' in request.resource.data) ||
+               request.resource.data.role in ['admin', 'assistant', 'employee']) &&
+             (!('status' in request.resource.data) ||
+               request.resource.data.status in ['pending', 'approved', 'rejected']) &&
+             (!('hasException' in request.resource.data) ||
+               request.resource.data.hasException is bool);
+    }
+
+    // A reservation and the profile it names must agree, after the commit.
+    function reservationOwnerProfileIsPaired() {
+      return request.resource.data.uid is string &&
+             existsAfter(/databases/$(database)/documents/users/$(request.resource.data.uid)) &&
+             getAfter(/databases/$(database)/documents/users/$(request.resource.data.uid)).data.employeeId
+               == request.resource.data.employeeId &&
+             getAfter(/databases/$(database)/documents/users/$(request.resource.data.uid)).data.uid
+               == request.resource.data.uid;
+    }
+
+    // --- Collection Rules ---
+
+    // Users: Profiles and roles
+    match /users/{userId} {
+      // Employees can read their own profile; admins/assistants can read all
+      allow read: if isOwner(userId) || isManager();
+
+      // Self-registration stays open on Spark (no deployed callable), with the
+      // exact approved schema: employee/pending, no exception, a real name and
+      // a valid employee id. The reservation is created in the SAME atomic
+      // commit (see the employee_ids rule below).
+      allow create: if isAuthenticated() &&
+        isOwner(userId) &&
+        request.resource.data.keys().hasOnly([
+          'uid', 'name', 'employeeId', 'role', 'status', 'hasException'
+        ]) &&
+        request.resource.data.keys().hasAll(['uid', 'name', 'employeeId', 'role', 'status']) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.role == 'employee' &&
+        request.resource.data.status == 'pending' &&
+        (!('hasException' in request.resource.data) || request.resource.data.hasException == false) &&
+        isNameValue(request.resource.data.name) &&
+        isEmployeeIdValue(request.resource.data.employeeId);
+
+      // Admins can update any user profile, but only its account fields and only
+      // to valid values. Employees can update their own profile, but ONLY
+      // ['name', 'status']. Neither can change uid, employeeId, role (owner),
+      // hasException (owner) or any lastOrder* field (owner/admin branch).
+      allow update: if (isAdmin() && adminUpdateIsValid(userId)) ||
+        // ORDER PROCESSING (manager): the summary the processor owns.
+        // hasException may only be CONSUMED here; granting it stays admin-only.
+        (isManager() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'hasException', 'lastOrderId', 'lastOrderDate', 'lastOrderMonthYear',
+            'lastOrderStatus', 'lastOrderIsException'
+          ]) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'hasException', 'lastOrderId', 'lastOrderDate', 'lastOrderMonthYear',
+            'lastOrderStatus', 'lastOrderIsException'
+          ]) &&
+          uidIsImmutable(userId) &&
+          employeeIdIsImmutable() &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.status == resource.data.status &&
+          (!('hasException' in request.resource.data.diff(resource.data).affectedKeys()) ||
+            (request.resource.data.hasException == false &&
+             request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastOrderId'])))
+        ) || (
+        isOwner(userId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'status']) &&
+        uidIsImmutable(userId) &&
+        employeeIdIsImmutable() &&
+        fieldIsPreserved('name') &&
+        fieldIsPreserved('status') &&
+        (!('name' in request.resource.data) || isNameValue(request.resource.data.name)) &&
+        ((('role' in resource.data) && ('role' in request.resource.data) &&
+          request.resource.data.role == resource.data.role) ||
+         (!('role' in resource.data) && !('role' in request.resource.data))) &&
+        ((('status' in resource.data) && ('status' in request.resource.data) &&
+          (request.resource.data.status == resource.data.status ||
+           (resource.data.status == 'rejected' && request.resource.data.status == 'pending'))) ||
+         (!('status' in resource.data) && !('status' in request.resource.data)))
+      );
+
+      // Account deletion is DISABLED in V4.3: no client, administrator included,
+      // may delete a profile, and there is no tombstone/`deleted_accounts` path.
+      allow delete: if false;
+    }
+
+    // Employee ids: PERMANENT, opaque uniqueness reservations.
+    //
+    // The document id is the canonical `base64url(SHA-256(employeeId))`. No
+    // client may ever read one (that would disclose the directory of employee
+    // ids), change one, or release one. Creation is only legal as part of the
+    // atomic registration/provisioning commit: the referenced profile must
+    // exist after the commit and must carry exactly this employeeId and uid.
+    match /employee_ids/{reservationId} {
+      allow read: if false;
+      allow update, delete: if false;
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.keys().hasOnly(['employeeId', 'uid', 'createdAt', 'backfilled']) &&
+        request.resource.data.keys().hasAll(['employeeId', 'uid']) &&
+        isEmployeeIdValue(request.resource.data.employeeId) &&
+        reservationOwnerProfileIsPaired() &&
+        // The caller may reserve their own id, or an administrator may backfill
+        // the reservation of an existing profile (create-only; never rewritten).
+        (request.resource.data.uid == request.auth.uid || isAdmin());
+    }
+
+    // Medicines: Inventory management
+    match /medicines/{medicineId} {
+      // Authenticated users can read medicine catalog
+      allow read: if isAuthenticated();
+
+      // Only admins/assistants can create, update, or delete medicines/stock
+      allow write: if isManager();
+    }
+
+    // Orders: Finalized medicine orders
+    match /orders/{orderId} {
+      // Users can read their own orders; admins/assistants can read all
+      allow read: if isManager() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+
+      // Only admins/assistants can create, update, or delete orders
+      allow write: if isManager();
+    }
+
+    // Stock Logs: Audit trail for inventory movements
+    match /stock_logs/{logId} {
+      // Only admins/assistants can read, create, update, or delete stock logs
+      allow read, write: if isManager();
+    }
+
+    // Order Requests: Trusted submission path for employee orders
+    match /order_requests/{requestId} {
+      // Employees can read their own requests to monitor status; admins/assistants can read all
+      allow read: if isManager() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+
+      // Approved employees can create new pending requests for themselves
+      allow create: if isApproved() &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.items is list &&
+        request.resource.data.keys().hasOnly(['uid', 'items', 'status', 'requestDate']);
+
+      // Only admins/assistants can update or delete requests
+      allow update, delete: if isManager();
+    }
+
+    // Settings: System configuration
+    match /settings/{docId} {
+      // Authenticated users can read settings (e.g. operational schedule)
+      allow read: if isAuthenticated();
+
+      // Only admins/assistants can update settings
+      allow write: if isManager();
+    }
+  }
+}

@@ -1,4 +1,5 @@
 /// <reference path="./domain-view.d.ts" />
+/// <reference path="./backup-contract.d.ts" />
 
 /**
  * Single source of truth for the renderer <-> main-process contract.
@@ -350,6 +351,24 @@ interface DrugManagerApi {
   stockLogs: {
     list(): Promise<ApplicationResult<readonly StockLogView[]>>;
     listByOrder(input: GetStockLogsByOrderInput): Promise<ApplicationResult<readonly StockLogView[]>>;
+  };
+  /**
+   * LOCAL backup and restore. Administrator-only, enforced in Main.
+   *
+   * Every call answers with `BackupOperationResult`, a backup-specific envelope
+   * that carries an actionable local failure (unavailable drive, wrong key,
+   * damaged manifest) rather than the generic business-error sentence.
+   */
+  backup: {
+    getStatus(): Promise<BackupOperationResult<BackupStatusView>>;
+    configure(input: ConfigureBackupInput): Promise<BackupOperationResult<BackupStatusView>>;
+    /** Native directory picker; returns null when the administrator cancels. */
+    chooseDirectory(): Promise<BackupOperationResult<string | null>>;
+    run(): Promise<BackupOperationResult<BackupRunView>>;
+    verify(input: BackupReferenceInput): Promise<BackupOperationResult<RestorePreviewView>>;
+    previewRestore(input: BackupReferenceInput): Promise<BackupOperationResult<RestorePreviewView>>;
+    restore(input: RestoreBackupInput): Promise<BackupOperationResult<RestoreReportView>>;
+    evaluateSchedule(): Promise<BackupOperationResult<string>>;
   };
   orders: {
     /**

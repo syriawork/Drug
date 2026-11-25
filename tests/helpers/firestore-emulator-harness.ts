@@ -307,7 +307,7 @@ export class EmulatorHarness {
   public async rawRequest(
     relativePath: string,
     options: {
-      readonly method: 'GET' | 'POST' | 'PATCH';
+      readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
       readonly token?: string | null;
       readonly body?: unknown;
     },

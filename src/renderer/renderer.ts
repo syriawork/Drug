@@ -505,6 +505,7 @@ const NAV_ENTRIES: readonly NavEntry[] = Object.freeze([
   { view: 'request-submit', label: 'إرسال طلب أدوية', implemented: true },
   { view: 'stock', label: 'سجل حركة المخزون', implemented: true },
   { view: 'settings', label: 'الإعدادات', implemented: true },
+  { view: 'backup', label: 'النسخ الاحتياطي', implemented: true },
 ]);
 
 /**
@@ -1090,6 +1091,10 @@ function selectView(view: string): void {
   setHidden(ELEMENT_IDS.myOrdersView, myOrdersHidden);
   setHidden(ELEMENT_IDS.settingsView, settingsHidden);
   setHidden(ELEMENT_IDS.requestSubmitView, requestSubmitHidden);
+  // The local backup page is HIDDEN unless selected. It is NOT hidden by role:
+  // the Main process decides who may use it, and a hidden control would be a
+  // misleading answer to an assistant who is refused anyway.
+  setHidden('backup-view', target.view !== 'backup');
   // Stage 14: the movement audit panel. Hidden like every other page unless it is
   // the active view, so its rows can never be read out of context on another one.
   const stockHidden = target.view !== 'stock';
@@ -1097,6 +1102,11 @@ function selectView(view: string): void {
   setHidden(ELEMENT_IDS.placeholderView, target.implemented);
 
   if (target.implemented) {
+    // The backup page always re-reads: its state includes destination
+    // availability (a removed external drive) and a restore in progress.
+    if (target.view === 'backup') {
+      void loadLocalBackupStatus();
+    }
     // Each page loads on first open and then serves from its cache, so
     // switching back to it does not re-hit the backend for no reason.
     if (target.view === 'users') {
@@ -1668,6 +1678,7 @@ function attachHandlers(): void {
       }
     });
   }
+  attachBackupHandlers();
 }
 
 /**
@@ -1785,20 +1796,27 @@ function openUserDialog(uid: string): void {
 /**
  * Enables the edit controls.
  *
+ * User-account administration is reserved for the signed-in ADMINISTRATOR. An
+ * assistant keeps its operational pages but these controls stay disabled for it.
+ *
  * This is USABILITY ONLY, and it is worth being precise about why it is not a
- * security decision: an employee who reaches these buttons anyway is refused by
- * firestore.rules, not by this flag. Hiding them saves a pointless round trip and
- * a confusing error; it grants nothing. The Stage 9 emulator suite proves the
- * server still answers 403.
+ * security decision: an assistant or employee who reaches these buttons anyway
+ * is refused by firestore.rules, not by this flag. Disabling them saves a
+ * pointless round trip and a confusing error; it grants nothing. The Stage 9
+ * emulator suite proves the server still answers 403.
  */
 function applyEditAvailability(user: UserListItemView): void {
-  const isManager = user.role === 'admin' || user.role === 'assistant';
+  // User-account administration belongs to the SIGNED-IN administrator only.
+  // An assistant keeps every operational page but cannot rename, approve,
+  // reject or grant here; an employee cannot either. This is USABILITY: the
+  // Rules are the authority and refuse the write regardless of this flag.
+  const isAdministrator = currentAuthState?.role === 'admin';
   const busy = userSaveInFlight;
-  setDisabled(ELEMENT_IDS.userSave, !isManager || busy);
-  setDisabled(ELEMENT_IDS.userApprove, !isManager || user.status === 'approved' || busy);
-  setDisabled(ELEMENT_IDS.userReject, !isManager || user.status === 'rejected' || busy);
-  setDisabled(ELEMENT_IDS.userGrantException, !isManager || user.hasException || busy);
-  setDisabled(ELEMENT_IDS.userRevokeException, !isManager || !user.hasException || busy);
+  setDisabled(ELEMENT_IDS.userSave, !isAdministrator || busy);
+  setDisabled(ELEMENT_IDS.userApprove, !isAdministrator || user.status === 'approved' || busy);
+  setDisabled(ELEMENT_IDS.userReject, !isAdministrator || user.status === 'rejected' || busy);
+  setDisabled(ELEMENT_IDS.userGrantException, !isAdministrator || user.hasException || busy);
+  setDisabled(ELEMENT_IDS.userRevokeException, !isAdministrator || !user.hasException || busy);
 }
 
 /** Shows the dialog, tolerating a harness without the `showModal` method. */
@@ -3866,3 +3884,507 @@ async function loadSettings(reason: 'loading' | 'refreshing'): Promise<void> {
  * `api.settings.save`. The two dead fields are never included: they are
  * preserved by the service layer from the stored document.
  */
+// ====================== LOCAL BACKUP AND RESTORE ======================
+//
+// Administrator-only in Main. This file can name a backup, a directory and a
+// confirmation token; it never sees the encryption key, a document or a token.
+// Every failure arrives as a code plus an app-chosen message and a technical
+// detail, never as a thrown Error.
+
+const BACKUP_IDS = Object.freeze({
+  refresh: 'backup-refresh',
+  state: 'backup-state',
+  stateMessage: 'backup-state-message',
+  keyState: 'backup-key-state',
+  lastComplete: 'backup-last-complete',
+  restoreState: 'backup-restore-state',
+  primaryPath: 'backup-primary-path',
+  choosePrimary: 'backup-choose-primary',
+  secondaryPath: 'backup-secondary-path',
+  chooseSecondary: 'backup-choose-secondary',
+  clearSecondary: 'backup-clear-secondary',
+  retention: 'backup-retention',
+  dailyHour: 'backup-daily-hour',
+  automatic: 'backup-automatic',
+  authPath: 'backup-auth-path',
+  save: 'backup-save',
+  run: 'backup-run',
+  select: 'backup-select',
+  verify: 'backup-verify',
+  preview: 'backup-preview',
+  previewPanel: 'backup-preview-panel',
+  previewSummary: 'backup-preview-summary',
+  previewProblems: 'backup-preview-problems',
+  previewConsistency: 'backup-preview-consistency',
+  confirmToken: 'backup-confirm-token',
+  overwrite: 'backup-overwrite',
+  resume: 'backup-resume',
+  restore: 'backup-restore',
+  result: 'backup-result',
+  resultMessage: 'backup-result-message',
+});
+
+const BACKUP_ERROR_LABELS: Readonly<Record<BackupFailureCode, string>> = Object.freeze({
+  AUTHORIZATION_DENIED: 'هذه العملية متاحة لمدير نظام معتمد فقط.',
+  VALIDATION_FAILED: 'تعذّر تنفيذ العملية: الطلب أو الملف أو النسخة غير صالح.',
+  INFRASTRUCTURE_FAILURE: 'تعذّر الوصول إلى وجهة النسخ أو الشبكة. تحقق من القرص.',
+  CONFLICT: 'عملية نسخ أو استعادة أخرى قيد التنفيذ. انتظر انتهاءها.',
+  INTERNAL_ERROR: 'حدث خطأ غير متوقع أثناء عملية النسخ.',
+});
+
+let localBackupStatus: BackupStatusView | null = null;
+let localBackupPreview: RestorePreviewView | null = null;
+let localBackupBusy = false;
+
+function backupFailureText(failure: BackupOperationFailure): string {
+  return `${BACKUP_ERROR_LABELS[failure.code]} (${failure.detail})`;
+}
+
+function setLocalBackupState(state: string, message: string): void {
+  const region = document.getElementById(BACKUP_IDS.state);
+  region?.setAttribute('data-view-state', state);
+  setText(BACKUP_IDS.stateMessage, message);
+}
+
+function setLocalBackupResult(state: string, message: string): void {
+  const region = document.getElementById(BACKUP_IDS.result);
+  region?.setAttribute('data-view-state', state);
+  setText(BACKUP_IDS.resultMessage, message);
+}
+
+function formatBackupDate(value: string | null): string {
+  if (value === null || value.length === 0) {
+    return '—';
+  }
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+function backupKindLabel(kind: string | null): string {
+  if (kind === 'automatic') {
+    return 'تلقائية';
+  }
+  if (kind === 'protective') {
+    return 'حماية';
+  }
+  return 'يدوية';
+}
+
+function backupStatusLabel(status: BackupItemView['status']): string {
+  if (status === 'complete') {
+    return 'مكتملة';
+  }
+  if (status === 'incomplete') {
+    return 'ناقصة';
+  }
+  return 'غير قابلة للقراءة';
+}
+
+function selectedBackupItem(): BackupItemView | null {
+  const status = localBackupStatus;
+  const select = document.getElementById(BACKUP_IDS.select) as HTMLSelectElement | null;
+  if (status === null || select === null || select.value.length === 0) {
+    return null;
+  }
+  const match = status.backups.find((item) => item.folderName === select.value);
+  return match?.backupId == null ? null : match;
+}
+
+function refreshLocalBackupButtons(): void {
+  const item = selectedBackupItem();
+  const blocked = localBackupBusy || item === null;
+  setDisabled(BACKUP_IDS.verify, blocked);
+  setDisabled(BACKUP_IDS.preview, blocked);
+  setDisabled(BACKUP_IDS.run, localBackupBusy);
+  setDisabled(BACKUP_IDS.save, localBackupBusy);
+  setDisabled(BACKUP_IDS.choosePrimary, localBackupBusy);
+  setDisabled(BACKUP_IDS.chooseSecondary, localBackupBusy);
+  setDisabled(BACKUP_IDS.clearSecondary, localBackupBusy);
+  setDisabled(BACKUP_IDS.restore, localBackupBusy || localBackupPreview?.canRestore !== true);
+}
+
+function renderLocalBackupStatus(): void {
+  const status = localBackupStatus;
+  if (status === null) {
+    return;
+  }
+
+  const primary = document.getElementById(BACKUP_IDS.primaryPath) as HTMLInputElement | null;
+  if (primary !== null) {
+    primary.value = status.settings.primaryPath;
+  }
+  const secondary = document.getElementById(BACKUP_IDS.secondaryPath) as HTMLInputElement | null;
+  if (secondary !== null) {
+    secondary.value = status.settings.secondaryPath ?? '';
+  }
+  const retention = document.getElementById(BACKUP_IDS.retention) as HTMLInputElement | null;
+  if (retention !== null) {
+    retention.value = String(status.settings.retentionCount);
+  }
+  const dailyHour = document.getElementById(BACKUP_IDS.dailyHour) as HTMLInputElement | null;
+  if (dailyHour !== null) {
+    dailyHour.value = String(status.settings.dailyHour);
+  }
+  const automatic = document.getElementById(BACKUP_IDS.automatic) as HTMLInputElement | null;
+  if (automatic !== null) {
+    automatic.checked = status.settings.automaticEnabled;
+  }
+  const authPath = document.getElementById(BACKUP_IDS.authPath) as HTMLInputElement | null;
+  if (authPath !== null) {
+    authPath.value = status.settings.authMetadataPath ?? '';
+  }
+
+  setText(
+    BACKUP_IDS.keyState,
+    status.key.configured
+      ? `مضبوط (${status.key.keyId ?? ''})`
+      : 'لم يُنشأ بعد؛ يُنشأ تلقائيًا مع أول نسخة. لا تُخزَّن النسخ بدونه.',
+  );
+  setText(BACKUP_IDS.lastComplete, formatBackupDate(status.lastCompleteBackupAt));
+  setText(
+    BACKUP_IDS.restoreState,
+    status.restore.inProgress
+      ? `استعادة قيد التنفيذ منذ ${formatBackupDate(status.restore.startedAt)}`
+      : 'لا توجد استعادة قيد التنفيذ',
+  );
+
+  const destinationSummary = status.destinations
+    .map((destination) => `${destination.id === 'primary' ? 'الأساسي' : 'الثاني'}: ${
+      destination.state === 'available' ? 'متاح' : destination.detail
+    }`)
+    .join('  |  ');
+  const schedulerNote = status.scheduler.lastAutomaticError === null
+    ? ''
+    : ` آخر خطأ للنسخ التلقائي: ${status.scheduler.lastAutomaticError}`;
+  setLocalBackupState(
+    status.destinations.some((destination) => destination.state !== 'available') ? 'warning' : 'ready',
+    `${destinationSummary || 'لا توجد وجهات'}.${schedulerNote}`,
+  );
+
+  const select = document.getElementById(BACKUP_IDS.select) as HTMLSelectElement | null;
+  if (select !== null) {
+    const previous = select.value;
+    select.textContent = '';
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = status.backups.length === 0 ? 'لا توجد نسخ' : 'اختر نسخة';
+    select.append(placeholder);
+    for (const item of status.backups) {
+      if (item.backupId === null) {
+        continue;
+      }
+      const option = document.createElement('option');
+      option.value = item.folderName;
+      option.textContent = `${formatBackupDate(item.createdAt)} — ${backupKindLabel(item.kind)} — ${
+        backupStatusLabel(item.status)
+      } — ${item.totalDocuments ?? 0} مستند`;
+      select.append(option);
+    }
+    select.value = previous;
+  }
+
+  refreshLocalBackupButtons();
+}
+
+async function loadLocalBackupStatus(message: string | null = null): Promise<void> {
+  const api = getDrugManagerApi();
+  if (api === null) {
+    setLocalBackupState('error', BRIDGE_UNAVAILABLE_MESSAGE);
+    return;
+  }
+  if (localBackupBusy) {
+    return;
+  }
+  localBackupBusy = true;
+  refreshLocalBackupButtons();
+  setLocalBackupState('loading', 'جارٍ قراءة حالة النسخ المحلي…');
+  try {
+    const result = await api.backup.getStatus();
+    if (!result.ok) {
+      setLocalBackupState('error', backupFailureText(result));
+      return;
+    }
+    localBackupStatus = result.value;
+    renderLocalBackupStatus();
+    if (message !== null) {
+      setLocalBackupState('success', message);
+    }
+  } catch {
+    setLocalBackupState('error', 'تعذّر قراءة حالة النسخ المحلي.');
+  } finally {
+    localBackupBusy = false;
+    refreshLocalBackupButtons();
+  }
+}
+
+async function saveLocalBackupSettings(): Promise<void> {
+  const api = getDrugManagerApi();
+  if (api === null) {
+    setLocalBackupResult('error', BRIDGE_UNAVAILABLE_MESSAGE);
+    return;
+  }
+  const retentionInput = document.getElementById(BACKUP_IDS.retention) as HTMLInputElement | null;
+  const dailyInput = document.getElementById(BACKUP_IDS.dailyHour) as HTMLInputElement | null;
+  const automaticInput = document.getElementById(BACKUP_IDS.automatic) as HTMLInputElement | null;
+  const secondaryInput = document.getElementById(BACKUP_IDS.secondaryPath) as HTMLInputElement | null;
+  const authInput = document.getElementById(BACKUP_IDS.authPath) as HTMLInputElement | null;
+  const retention = Number.parseInt(retentionInput?.value ?? '', 10);
+  const dailyHour = Number.parseInt(dailyInput?.value ?? '', 10);
+  if (!Number.isInteger(retention) || retention < 30 || retention > 400) {
+    setLocalBackupResult('error', 'عدد النسخ المحفوظة يجب أن يكون عددًا صحيحًا بين 30 و400.');
+    return;
+  }
+  if (!Number.isInteger(dailyHour) || dailyHour < 0 || dailyHour > 23) {
+    setLocalBackupResult('error', 'ساعة النسخ اليومي يجب أن تكون بين 0 و23.');
+    return;
+  }
+  const secondaryPath = (secondaryInput?.value ?? '').trim();
+  const authMetadataPath = (authInput?.value ?? '').trim();
+
+  localBackupBusy = true;
+  refreshLocalBackupButtons();
+  try {
+    const result = await api.backup.configure({
+      secondaryPath: secondaryPath.length === 0 ? null : secondaryPath,
+      authMetadataPath: authMetadataPath.length === 0 ? null : authMetadataPath,
+      retentionCount: retention,
+      dailyHour,
+      automaticEnabled: automaticInput?.checked === true,
+    });
+    if (!result.ok) {
+      setLocalBackupResult('error', backupFailureText(result));
+      return;
+    }
+    localBackupStatus = result.value;
+    renderLocalBackupStatus();
+    setLocalBackupResult('success', 'تم حفظ إعدادات النسخ.');
+  } catch {
+    setLocalBackupResult('error', 'تعذّر حفظ إعدادات النسخ.');
+  } finally {
+    localBackupBusy = false;
+    refreshLocalBackupButtons();
+  }
+}
+
+async function chooseLocalBackupDirectory(which: 'primary' | 'secondary'): Promise<void> {
+  const api = getDrugManagerApi();
+  if (api === null) {
+    setLocalBackupResult('error', BRIDGE_UNAVAILABLE_MESSAGE);
+    return;
+  }
+  try {
+    const result = await api.backup.chooseDirectory();
+    if (!result.ok) {
+      setLocalBackupResult('error', backupFailureText(result));
+      return;
+    }
+    if (result.value === null) {
+      return;
+    }
+    const input = document.getElementById(
+      which === 'primary' ? BACKUP_IDS.primaryPath : BACKUP_IDS.secondaryPath,
+    ) as HTMLInputElement | null;
+    if (input !== null) {
+      input.value = result.value;
+    }
+    setLocalBackupResult('success', 'تم اختيار المسار. احفظ الإعدادات لتثبيته.');
+  } catch {
+    setLocalBackupResult('error', 'تعذّر فتح منتقي المجلدات.');
+  }
+}
+
+async function runLocalBackup(): Promise<void> {
+  const api = getDrugManagerApi();
+  if (api === null) {
+    setLocalBackupResult('error', BRIDGE_UNAVAILABLE_MESSAGE);
+    return;
+  }
+  if (localBackupBusy) {
+    return;
+  }
+  localBackupBusy = true;
+  refreshLocalBackupButtons();
+  setLocalBackupResult('loading', 'جارٍ إنشاء نسخة محلية مشفّرة…');
+  try {
+    const result = await api.backup.run();
+    if (!result.ok) {
+      setLocalBackupResult('error', backupFailureText(result));
+      return;
+    }
+    const failedDestinations = result.value.destinations
+      .filter((destination) => destination.status !== 'written')
+      .map((destination) => `${destination.id}: ${destination.detail}`);
+    const warningText = [...result.value.warnings, ...failedDestinations].join(' ');
+    const writtenCount = result.value.destinations
+      .filter((destination) => destination.status === 'written').length;
+    setLocalBackupResult(
+      result.value.status === 'complete' && failedDestinations.length === 0 ? 'success' : 'warning',
+      `النسخة ${result.value.backupId}: ${result.value.totalDocuments} مستندًا، `
+        + `${writtenCount} وجهة/وجهات مكتوبة. ${warningText}`,
+    );
+    await loadLocalBackupStatus();
+  } catch {
+    setLocalBackupResult('error', 'تعذّر إنشاء النسخة المحلية.');
+  } finally {
+    localBackupBusy = false;
+    refreshLocalBackupButtons();
+  }
+}
+
+async function inspectSelectedBackup(preview: boolean): Promise<void> {
+  const api = getDrugManagerApi();
+  const item = selectedBackupItem();
+  if (api === null || item === null || item.backupId === null) {
+    setLocalBackupResult('error', 'اختر نسخة صالحة أولًا.');
+    return;
+  }
+  localBackupBusy = true;
+  refreshLocalBackupButtons();
+  setLocalBackupResult(
+    'loading',
+    preview ? 'جارٍ التحقق من النسخة وعرض خطة الاستعادة…' : 'جارٍ التحقق من النسخة…',
+  );
+  try {
+    const result = await api.backup.previewRestore({
+      backupId: item.backupId,
+      destinationId: item.destinationId,
+    });
+    if (!result.ok) {
+      setLocalBackupResult('error', backupFailureText(result));
+      return;
+    }
+    localBackupPreview = result.value;
+    renderLocalBackupPreview(result.value);
+    setLocalBackupResult(
+      result.value.canRestore ? 'success' : 'warning',
+      result.value.canRestore
+        ? 'النسخة سليمة وجاهزة للاستعادة بعد التأكيد.'
+        : 'النسخة غير صالحة للاستعادة؛ راجع المشكلات.',
+    );
+  } catch {
+    setLocalBackupResult('error', 'تعذّر التحقق من النسخة.');
+  } finally {
+    localBackupBusy = false;
+    refreshLocalBackupButtons();
+  }
+}
+
+function renderLocalBackupPreview(preview: RestorePreviewView): void {
+  setHidden(BACKUP_IDS.previewPanel, false);
+  const counts = Object.entries(preview.documentCounts)
+    .map(([collection, count]) => `${collection}=${count}`)
+    .join(', ');
+  setText(
+    BACKUP_IDS.previewSummary,
+    `النسخة ${preview.backupId} بتاريخ ${formatBackupDate(preview.createdAt)} — `
+      + `${preview.totalDocuments} مستندًا (${counts}) — سجلات العملية: ${preview.journalFileCount} — `
+      + `حسابات Auth: ${preview.authAccountCount} — المعرّف المطلوب: ${preview.confirmationToken}`,
+  );
+  setText(
+    BACKUP_IDS.previewConsistency,
+    `طريقة الاتساق: ${preview.consistencyMethod} (${preview.consistencyGuarantee}). `
+      + 'الاستعادة تتطلب كتابة معرّف النسخة أعلاه حرفيًا.',
+  );
+
+  const problems = document.getElementById(BACKUP_IDS.previewProblems);
+  if (problems !== null) {
+    problems.textContent = '';
+    for (const problem of [...preview.problems, ...preview.integrityProblems, ...preview.warnings]) {
+      const item = document.createElement('li');
+      item.textContent = problem;
+      problems.append(item);
+    }
+  }
+}
+
+async function runLocalRestore(): Promise<void> {
+  const api = getDrugManagerApi();
+  const preview = localBackupPreview;
+  const item = selectedBackupItem();
+  if (api === null) {
+    setLocalBackupResult('error', BRIDGE_UNAVAILABLE_MESSAGE);
+    return;
+  }
+  if (preview === null || item === null) {
+    setLocalBackupResult('error', 'اعرض خطة الاستعادة أولًا.');
+    return;
+  }
+  const tokenInput = document.getElementById(BACKUP_IDS.confirmToken) as HTMLInputElement | null;
+  const overwriteInput = document.getElementById(BACKUP_IDS.overwrite) as HTMLInputElement | null;
+  const resumeInput = document.getElementById(BACKUP_IDS.resume) as HTMLInputElement | null;
+  const token = (tokenInput?.value ?? '').trim();
+  if (token !== preview.backupId) {
+    setLocalBackupResult('error', 'معرّف التأكيد لا يطابق معرّف النسخة.');
+    return;
+  }
+
+  localBackupBusy = true;
+  refreshLocalBackupButtons();
+  setLocalBackupResult('loading', 'جارٍ إنشاء نسخة حماية ثم تنفيذ الاستعادة…');
+  try {
+    const result = await api.backup.restore({
+      backupId: preview.backupId,
+      destinationId: item.destinationId,
+      confirmationToken: token,
+      overwriteExisting: overwriteInput?.checked === true,
+      resume: resumeInput?.checked === true,
+    });
+    if (!result.ok) {
+      setLocalBackupResult('error', backupFailureText(result));
+      return;
+    }
+    const report = result.value;
+    setLocalBackupResult(
+      report.status === 'completed' ? 'success' : 'warning',
+      `الاستعادة ${report.restoreId}: ${report.created} منشأ، ${report.replaced} مستبدل، `
+        + `${report.unchanged} مطابق، ${report.conflicts} تعارض، ${report.failed} فاشل. `
+        + `نسخة الحماية: ${report.protectiveBackupId ?? '—'}. التقرير: ${report.reportPath}`,
+    );
+    localBackupPreview = null;
+    await loadLocalBackupStatus();
+  } catch {
+    setLocalBackupResult('error', 'تعذّر تنفيذ الاستعادة.');
+  } finally {
+    localBackupBusy = false;
+    refreshLocalBackupButtons();
+  }
+}
+
+function attachBackupHandlers(): void {
+  document.getElementById(BACKUP_IDS.refresh)?.addEventListener('click', () => {
+    void loadLocalBackupStatus();
+  });
+  document.getElementById(BACKUP_IDS.save)?.addEventListener('click', () => {
+    void saveLocalBackupSettings();
+  });
+  document.getElementById(BACKUP_IDS.choosePrimary)?.addEventListener('click', () => {
+    void chooseLocalBackupDirectory('primary');
+  });
+  document.getElementById(BACKUP_IDS.chooseSecondary)?.addEventListener('click', () => {
+    void chooseLocalBackupDirectory('secondary');
+  });
+  document.getElementById(BACKUP_IDS.clearSecondary)?.addEventListener('click', () => {
+    const input = document.getElementById(BACKUP_IDS.secondaryPath) as HTMLInputElement | null;
+    if (input !== null) {
+      input.value = '';
+    }
+    setLocalBackupResult('success', 'سيُزال المسار الثاني عند حفظ الإعدادات.');
+  });
+  document.getElementById(BACKUP_IDS.run)?.addEventListener('click', () => {
+    void runLocalBackup();
+  });
+  document.getElementById(BACKUP_IDS.verify)?.addEventListener('click', () => {
+    void inspectSelectedBackup(false);
+  });
+  document.getElementById(BACKUP_IDS.preview)?.addEventListener('click', () => {
+    void inspectSelectedBackup(true);
+  });
+  document.getElementById(BACKUP_IDS.select)?.addEventListener('change', () => {
+    localBackupPreview = null;
+    setHidden(BACKUP_IDS.previewPanel, true);
+    refreshLocalBackupButtons();
+  });
+  document.getElementById(BACKUP_IDS.restore)?.addEventListener('click', () => {
+    void runLocalRestore();
+  });
+}

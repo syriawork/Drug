@@ -131,6 +131,36 @@ export interface FirestoreListResult {
   readonly nextPageToken: string | null;
 }
 
+/**
+ * A document kept in its Firestore WIRE shape (backup/restore only).
+ *
+ * The decoded `FirestoreDocument` is right for the application, which knows the
+ * business types. A backup must not use it: decoding turns `integerValue` and
+ * `doubleValue` into the same JavaScript number and can shorten a timestamp. This
+ * shape exists so a backup can preserve the exact stored value, and so a restore
+ * can write that exact value back.
+ */
+export interface RawFirestoreDocument {
+  readonly name: string;
+  readonly relativePath: string;
+  readonly createTime: string | null;
+  readonly updateTime: string | null;
+  readonly fields: FirestoreFields;
+}
+
+export interface RawQueryResult {
+  readonly documents: readonly RawFirestoreDocument[];
+  /** Firestore's read time for this batch, when the response carries one. */
+  readonly readTime: string | null;
+}
+
+export interface RawWriteRequest {
+  readonly relativePath: string;
+  readonly fields: FirestoreFields;
+  /** `create` adds an exists=false precondition; `replace` overwrites the fields. */
+  readonly mode: 'create' | 'replace';
+}
+
 export type FirestoreWriteKind = 'upsert' | 'create' | 'update';
 
 export interface FirestoreWriteRequest {
@@ -578,6 +608,137 @@ export class FirestoreRestClient {
     return Object.freeze(documents);
   }
 
+  /**
+   * POST :runQuery, keeping each document in its raw wire shape.
+   *
+   * Used by the backup reader with a read-only transaction id, so the pages of
+   * one collection and the pages of the next belong to the same snapshot.
+   */
+  public async runQueryRaw(
+    collectionId: string,
+    options: {
+      readonly transaction?: string | undefined;
+      readonly limit?: number | undefined;
+      readonly offset?: number | undefined;
+    } = {},
+  ): Promise<RawQueryResult> {
+    assertSafeRelativePath(collectionId);
+
+    const structuredQuery: Record<string, unknown> = {
+      from: [{ collectionId }],
+    };
+    if (options.limit !== undefined) {
+      structuredQuery['limit'] = options.limit;
+    }
+    if (options.offset !== undefined) {
+      structuredQuery['offset'] = options.offset;
+    }
+    const body: Record<string, unknown> = { structuredQuery };
+    if (options.transaction !== undefined) {
+      body['transaction'] = options.transaction;
+    }
+
+    const payload = await this.sendJson('POST', `${this.documentsPrefix()}:runQuery`, { body });
+    if (!Array.isArray(payload)) {
+      throw this.invalidResponseError('runQuery');
+    }
+
+    const documents: RawFirestoreDocument[] = [];
+    let readTime: string | null = null;
+    for (const entry of payload) {
+      const record = asRecord(entry);
+      if (record === null) {
+        continue;
+      }
+      const entryReadTime = readOptionalString(record, 'readTime');
+      if (readTime === null) {
+        readTime = entryReadTime;
+      } else if (entryReadTime !== null && entryReadTime !== readTime) {
+        throw new FirestoreRestError({
+          reason: 'UNKNOWN',
+          httpStatus: 0,
+          requestSent: true,
+          message: 'استجابة Firestore غير متسقة: أوقات قراءة مختلفة داخل استعلام واحد',
+        });
+      }
+      const document = record['document'];
+      if (document !== null && document !== undefined) {
+        documents.push(this.toRawDocument(document));
+      }
+    }
+
+    return Object.freeze({ documents: Object.freeze(documents), readTime });
+  }
+
+  /** POST :batchGet, keeping each document in its raw wire shape. */
+  public async batchGetRawDocuments(
+    relativePaths: readonly string[],
+    transaction?: string,
+  ): Promise<readonly (RawFirestoreDocument | null)[]> {
+    if (relativePaths.length === 0) {
+      return Object.freeze([]);
+    }
+    const resourceNames = relativePaths.map((relativePath) => this.toResourceName(relativePath));
+    const body: Record<string, unknown> = { documents: resourceNames };
+    if (transaction !== undefined) {
+      body['transaction'] = transaction;
+    }
+    const payload = await this.sendJson('POST', `${this.documentsPrefix()}:batchGet`, { body });
+    if (!Array.isArray(payload)) {
+      throw this.invalidResponseError('batchGet');
+    }
+
+    const foundByName = new Map<string, RawFirestoreDocument>();
+    for (const entry of payload) {
+      const record = asRecord(entry);
+      const document = record?.['found'];
+      if (document !== null && document !== undefined) {
+        const decoded = this.toRawDocument(document);
+        foundByName.set(decoded.name, decoded);
+      }
+    }
+    return Object.freeze(resourceNames.map((name) => foundByName.get(name) ?? null));
+  }
+
+  /**
+   * POST :commit with raw field maps.
+   *
+   * Deliberately separate from `commitWrites`: that method owns the application's
+   * write semantics (masks, transforms, derived masks). A restore must write the
+   * exact stored values with NO mask and NO transform, so the shape is built here
+   * from the backup payload alone. It never deletes and never runs a partial-mask
+   * update by accident.
+   */
+  public async commitRawWrites(
+    writes: readonly RawWriteRequest[],
+    transaction?: string,
+  ): Promise<FirestoreCommitResult> {
+    const encoded = writes.map((write) => {
+      assertSafeRelativePath(write.relativePath);
+      const wire: Record<string, unknown> = {
+        update: {
+          name: this.toResourceName(write.relativePath),
+          fields: write.fields,
+        },
+      };
+      if (write.mode === 'create') {
+        wire['currentDocument'] = { exists: false };
+      }
+      return wire;
+    });
+
+    const body: Record<string, unknown> = { writes: encoded };
+    if (transaction !== undefined) {
+      body['transaction'] = transaction;
+    }
+    const payload = await this.sendJson('POST', `${this.documentsPrefix()}:commit`, { body });
+    const record = asRecord(payload);
+    return Object.freeze({
+      commitTime: record ? readOptionalString(record, 'commitTime') : null,
+      writeCount: encoded.length,
+    });
+  }
+
   /** POST /v1/projects/{p}/databases/{d}/documents/{collection}?documentId=... (CreateDocument) */
   public async createDocument(
     collectionPath: string,
@@ -649,10 +810,18 @@ export class FirestoreRestClient {
     return this.toDocument(payload);
   }
 
-  /** POST /v1/projects/{p}/databases/{d}/documents:beginTransaction */
-  public async beginTransaction(): Promise<string> {
+  /**
+   * POST /v1/projects/{p}/databases/{d}/documents:beginTransaction
+   *
+   * `readOnly: true` is what makes a multi-collection read a single snapshot:
+   * every query executed with the returned transaction id observes the same
+   * version of the database. The transaction is rolled back when the read ends;
+   * no write is ever attempted through it.
+   */
+  public async beginTransaction(options: { readonly readOnly?: boolean } = {}): Promise<string> {
+    const body = options.readOnly === true ? { options: { readOnly: {} } } : {};
     const payload = await this.sendJson('POST', `${this.documentsPrefix()}:beginTransaction`, {
-      body: {},
+      body,
     });
     const record = asRecord(payload);
     const transaction = record ? readOptionalString(record, 'transaction') : null;
@@ -821,7 +990,10 @@ export class FirestoreRestClient {
 
   private documentUrl(relativePath: string): string {
     assertSafeRelativePath(relativePath);
-    return `${this.documentsPrefix()}/${relativePath}`;
+    // Encode per segment: ids legitimately contain `:` (e.g. submission ids) and
+    // may contain Unicode, which must not be pasted into a URL verbatim.
+    const encoded = relativePath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+    return `${this.documentsPrefix()}/${encoded}`;
   }
 
   private invalidResponseError(operation: string): FirestoreRestError {
@@ -995,6 +1167,26 @@ export class FirestoreRestClient {
       default:
         return 'فشل الطلب على Firestore';
     }
+  }
+
+  /** Keeps a document payload in its wire shape, validating only the envelope. */
+  private toRawDocument(payload: unknown): RawFirestoreDocument {
+    const record = asRecord(payload);
+    const name = record === null ? null : readOptionalString(record, 'name');
+    if (record === null || name === null) {
+      throw this.invalidResponseError('document');
+    }
+    const rawFields = record['fields'];
+    if (rawFields !== undefined && rawFields !== null && asRecord(rawFields) === null) {
+      throw this.invalidResponseError('document');
+    }
+    return Object.freeze({
+      name,
+      relativePath: this.toRelativePath(name),
+      createTime: readOptionalString(record, 'createTime'),
+      updateTime: readOptionalString(record, 'updateTime'),
+      fields: (rawFields ?? {}) as FirestoreFields,
+    });
   }
 
   /** Decodes a Firestore document payload into a typed, frozen snapshot. */

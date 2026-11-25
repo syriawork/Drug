@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createOperationIdentity } from '../functions/src/domain/operations';
@@ -7,9 +7,13 @@ import { createManagerApplication } from './application';
 import { APP_DEFAULTS, createAppConfig } from './config/app-config';
 import { createFirebaseClients } from './config/firebase-bootstrap';
 
+import { BackupFacade } from './backup/backup-facade';
+import { FirestoreRestoreTarget, FirestoreSnapshotSource } from './backup/firestore-snapshot';
+import { MaintenanceLock } from './backup/maintenance-lock';
 import { DRUG_MANAGER_API_VERSION } from './ipc/api';
 import { IPC_CHANNELS } from './ipc/channels';
 import { createIpcHandlers } from './ipc/handlers/application-handlers';
+import { createBackupHandlers } from './ipc/handlers/backup-handlers';
 import {
   type RepositoryContext,
   FirestoreMedicinesRepository,
@@ -136,6 +140,9 @@ const repositoryContext: RepositoryContext = {
   onWarning: (message) => log(`repository warning: ${message}`),
 };
 
+/** One shared users repository: the application layer and the backup admin gate read the same profiles. */
+const usersRepository = new FirestoreUsersRepository(repositoryContext);
+
 const orderProcessingService = new FirestoreOrderProcessingService(
   createOrderProcessingTransactionFactory(firestoreClient, {
     onWarning: (message) => log(`transaction warning: ${message}`),
@@ -145,7 +152,7 @@ const orderProcessingService = new FirestoreOrderProcessingService(
 
 const application = createManagerApplication({
   session: authService,
-  usersRepository: new FirestoreUsersRepository(repositoryContext),
+  usersRepository,
   medicinesRepository: new FirestoreMedicinesRepository(repositoryContext),
   settingsRepository: new FirestoreSettingsRepository(repositoryContext),
   orderRequestsRepository: new FirestoreOrderRequestsRepository(repositoryContext),
@@ -214,8 +221,38 @@ function log(message: string): void {
  * The five data channels come from the handler factory, which is where the
  * "handlers call application services, never repositories" rule is enforced.
  */
-function registerIpcHandlers(): void {
+function registerIpcHandlers(backupFacade: BackupFacade, maintenance: MaintenanceLock): void {
   ipcMain.handle(IPC_CHANNELS.appStatus, () => statusProvider());
+
+  /**
+   * Native directory picker for the administrator.
+   *
+   * It returns a PATH and nothing else. Choosing a directory cannot change a
+   * setting by itself: `backup.configure` is a separate, admin-gated call that
+   * re-validates the path (absolute, writable, not the key location).
+   */
+  ipcMain.handle(
+    IPC_CHANNELS.backupChooseDirectory,
+    async (): Promise<BackupOperationResult<string | null>> => {
+      try {
+        const result = mainWindow === null || mainWindow.isDestroyed()
+          ? await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
+          : await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
+        if (result.canceled || result.filePaths.length === 0) {
+          return { ok: true, value: null };
+        }
+        return { ok: true, value: result.filePaths[0] ?? null };
+      } catch (error: unknown) {
+        log(`backup: directory picker failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+        return {
+          ok: false,
+          code: 'INTERNAL_ERROR',
+          message: 'the directory picker could not be opened',
+          detail: 'DIALOG_FAILED',
+        };
+      }
+    },
+  );
 
   ipcMain.handle(IPC_CHANNELS.authSignIn, async (_event, credentials: unknown) => {
     return application.auth.signIn(credentials);
@@ -232,12 +269,24 @@ function registerIpcHandlers(): void {
   const applicationHandlers = createIpcHandlers({
     application,
     onDiagnostic: (message) => log(`ipc: ${message}`),
+    isWriteBlocked: () => maintenance.isActive(),
   });
   for (const [channel, handler] of Object.entries(applicationHandlers)) {
     ipcMain.handle(channel, handler);
   }
 
-  log(`ipc handlers registered: status + auth channels + ${Object.keys(applicationHandlers).length} application channels`);
+  const backupHandlers = createBackupHandlers({
+    facade: backupFacade,
+    onDiagnostic: (message) => log(`ipc: ${message}`),
+  });
+  for (const [channel, handler] of Object.entries(backupHandlers)) {
+    ipcMain.handle(channel, handler);
+  }
+
+  log(
+    `ipc handlers registered: status + auth channels + ${Object.keys(applicationHandlers).length} application channels `
+    + `+ backup (${Object.keys(backupHandlers).length} channels + directory picker)`,
+  );
 }
 
 /** Denies every optional permission (camera, geolocation, notifications, ...). */
@@ -442,8 +491,12 @@ function reportSelfTestFailure(error: unknown): void {
 }
 
 app.on('window-all-closed', () => {
+  backupFacade?.stop();
   app.quit();
 });
+
+/** Set once the window and the backup scheduler are alive. */
+let backupFacade: BackupFacade | null = null;
 
 void app.whenReady().then(async () => {
   await operationJournal.initialize();
@@ -455,9 +508,43 @@ void app.whenReady().then(async () => {
     installNetworkObserver(observedExternalRequests);
   }
 
+  const maintenance = new MaintenanceLock();
+  const firestoreConfig = firestoreClient.getConfig();
+  const facade = new BackupFacade({
+    settingsPath: join(app.getPath('userData'), 'backup', 'settings.json'),
+    workDirectory: join(app.getPath('userData'), 'backup'),
+    // A visible, ordinary folder: a backup the operator cannot find is not a backup.
+    defaultPrimaryPath: join(app.getPath('documents'), 'Drug Manager Backups'),
+    // Deliberately OUTSIDE every backup destination, and outside the backup work
+    // directory, so copying backups never copies the key that decrypts them.
+    defaultKeyFilePath: join(app.getPath('userData'), 'backup-key', 'backup-key.json'),
+    journalDirectory: join(app.getPath('userData'), 'operation-journal'),
+    appVersion: app.getVersion(),
+    projectId: firestoreConfig.projectId,
+    databaseId: firestoreConfig.databaseId,
+    snapshotSource: new FirestoreSnapshotSource({
+      client: firestoreClient,
+      onDiagnostic: (message) => log(`backup: ${message}`),
+    }),
+    restoreTarget: new FirestoreRestoreTarget({ client: firestoreClient }),
+    session: authService,
+    profiles: usersRepository,
+    maintenance,
+    onDiagnostic: (message) => log(`backup: ${message}`),
+  });
+  try {
+    await facade.initialize();
+    backupFacade = facade;
+  } catch (error: unknown) {
+    // A broken settings file must not stop the application from opening; the
+    // backup view reports the failure and the administrator can fix it.
+    log(`backup: local backup could not be initialised: ${error instanceof Error ? error.message : 'unknown error'}`);
+    backupFacade = facade;
+  }
+
   installContentGuards();
   hardenSession();
-  registerIpcHandlers();
+  registerIpcHandlers(facade, maintenance);
 
   mainWindow = createMainWindow();
   if (secondInstanceNeedsFocus) {

@@ -63,7 +63,13 @@
     "test:stage23": "npm run build && node --test dist/tests/stage23/orders-history-pagination-rest-repository.test.js dist/tests/stage23/orders-history-pagination-application.test.js dist/tests/stage23/orders-history-pagination-ipc.test.js dist/tests/stage23/orders-history-pagination-renderer.test.js",
     "test:stage36a2": "npm run build:node && node --test dist/tests/stage36a2/operation-journal.test.js dist/tests/firestore-architecture.test.js",
     "test:emulator:stage19": "npm run build && node --test dist/tests/repositories/order-stock-movements-rules-emulator.test.js",
-    "emulator:test:stage19": "node emulator-lab/scripts/run-stage19-emulator-tests.mjs"
+    "emulator:test:stage19": "node emulator-lab/scripts/run-stage19-emulator-tests.mjs",
+    "emulator:test:backup": "node emulator-lab/scripts/run-backup-restore-tests.mjs",
+    "test:backup:unit": "npm run build:node && node --test dist/tests/backup/backup-integrity.test.js dist/tests/backup/restore-identity.test.js",
+    "test:backup:local": "npm run build:node && node --test dist/tests/backup/local-backup.test.js dist/tests/backup/local-restore.test.js",
+    "emulator:test:local-backup": "node emulator-lab/scripts/run-local-backup-emulator-tests.mjs",
+    "emulator:test:phase0": "node emulator-lab/scripts/run-phase0-emulator-tests.mjs",
+    "emulator:test:v43": "node emulator-lab/scripts/run-v43-emulator-tests.mjs"
   },
   "devDependencies": {
     "@types/node": "24.19.0",

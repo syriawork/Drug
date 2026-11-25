@@ -246,18 +246,31 @@ export function buildFirestoreDocumentResourceName(config: FirestoreRestConfig, 
 }
 
 /**
- * Validates a relative Firestore path such as "users/abc" or "orders/2026/o1".
- * Only a conservative character set is accepted, which also makes URL building
- * injection-free by construction.
+ * Validates a relative Firestore path such as "users/abc", "orders/2026/o1" or
+ * "orderSubmissions/uid:request-1".
+ *
+ * The rule follows FIRESTORE's own document-id contract rather than an ASCII
+ * whitelist: ids may contain Unicode and `:` (the application itself builds
+ * submission ids as `<uid>:<requestId>`), but never `/`, whitespace, URL query or
+ * escape characters, and never the reserved `__...__` form. Each segment is
+ * percent-encoded when the URL is built, so this validation is defence in depth,
+ * not the only thing preventing URL injection.
  */
 export function assertSafeRelativePath(relativePath: string): void {
   if (relativePath.trim().length === 0) {
     throw new FirestoreConfigError('Firestore path must not be empty');
   }
-  if (!/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(relativePath)) {
+  const segments = relativePath.split('/');
+  const unsafe = segments.some((segment) =>
+    segment.length === 0
+    || segment === '.'
+    || segment === '..'
+    || /[\s\u0000-\u001f\u007f/?#%\\]/.test(segment)
+    || (segment.startsWith('__') && segment.endsWith('__')));
+  if (unsafe) {
     throw new FirestoreConfigError(
       `Firestore path contains unsupported characters (received: ${relativePath}); `
-      + 'this minimal client accepts letters, digits, "_", "-" and "/" only',
+      + 'document ids may not contain spaces, URL characters or "/", and ".", ".." and "__...__" are reserved',
     );
   }
 }
