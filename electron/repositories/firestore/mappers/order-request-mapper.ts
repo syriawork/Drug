@@ -16,6 +16,8 @@
  * are read-only here: Stage 5B never processes a request.
  */
 
+import { MAX_RAW_ITEMS } from '../../../domain/order-rules';
+import { DomainError } from '../../../domain/errors';
 import type { OrderItem, OrderRequest, OrderRequestStatus } from '../../../domain/models';
 import { isOrderRequestStatus } from '../../../domain/values';
 import { SERVER_TIMESTAMP } from '../../../services/firestore-codec';
@@ -63,6 +65,59 @@ export function mapOrderRequest(
   });
 }
 
+/** A medicine id must survive being used as a document id. */
+const MEDICINE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Validates the lines of a submission at the TRUSTED write boundary (D4).
+ *
+ * This is a CLIENT-SIDE defensive boundary, NOT a mirror of Firestore security
+ * enforcement: firestore.rules only requires `isApproved()`, the caller's own
+ * uid, `status == 'pending'`, `items is list` and a four-key allow-list - it
+ * does not validate the shape of an individual line. The purpose here is to
+ * refuse a malformed line inside the trusted process, so a bug in an upper
+ * layer cannot attempt a write that no other layer would reject, and a direct
+ * repository caller (which bypasses the application service) is covered too.
+ *
+ * Only authoritative constraints belong here: the A2 raw-line bound, the
+ * canonical medicine-id pattern and a positive safe-integer quantity. A
+ * magnitude ceiling or a name length has no source in the domain, and such a
+ * rule can reject a submission whose operation journal record already exists,
+ * leaving it permanently unresolved.
+ */
+export function validateOrderRequestItems(items: readonly OrderItem[]): void {
+  if (!Array.isArray(items) || items.length < 1 || items.length > MAX_RAW_ITEMS) {
+    throw new DomainError(
+      'INVALID_INPUT',
+      `an order request must carry 1..${MAX_RAW_ITEMS} medicine lines`,
+    );
+  }
+  for (const item of items) {
+    if (typeof item.medicineId !== 'string' || !MEDICINE_ID_PATTERN.test(item.medicineId)) {
+      throw new DomainError('INVALID_INPUT', 'an order-request line carries an invalid medicine id');
+    }
+    if (
+      typeof item.quantity !== 'number'
+      || !Number.isSafeInteger(item.quantity)
+      || item.quantity <= 0
+    ) {
+      throw new DomainError(
+        'INVALID_INPUT',
+        `an order-request line for ${item.medicineId} carries an invalid quantity`,
+      );
+    }
+    if (
+      typeof item.medicineName !== 'string'
+      || item.medicineName.trim().length === 0
+    ) {
+      throw new DomainError(
+        'INVALID_INPUT',
+        `an order-request line for ${item.medicineId} carries an invalid medicine name`,
+      );
+    }
+  }
+}
+
 /**
  * Builds the payload for a NEW pending order request.
  *
@@ -76,6 +131,7 @@ export function mapNewOrderRequest(input: {
   readonly uid: string;
   readonly items: readonly OrderItem[];
 }): { readonly data: Record<string, unknown>; readonly kind: 'create' } {
+  validateOrderRequestItems(input.items);
   return {
     kind: 'create',
     data: {

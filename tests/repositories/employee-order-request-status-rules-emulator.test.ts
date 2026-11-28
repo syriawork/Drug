@@ -174,7 +174,7 @@ describe('Stage 18 employee request-status reads against real Firestore Rules', 
 
   it('uses the established Rules fingerprint without changing either copy', () => {
     const projectRoot = join(__dirname, '..', '..', '..');
-    const expected = '1FA3C6076BBA8DA4F0E10138B9E61E62257943C3C689B01964F4EAB402CDC63B';
+    const expected = '247135F671F53E09D3A34C3B6DC0F038F8865C9B5FF49B80CC6BAE28DE8F7FDA';
     const labRules = join(projectRoot, 'emulator-lab', 'firestore.rules');
     const androidRules = process.env['DRUG_MANAGER_ANDROID_RULES_PATH']
       ?? join('E:', 'programs and applications', 'mobile', 'drug', 'firestore.rules');

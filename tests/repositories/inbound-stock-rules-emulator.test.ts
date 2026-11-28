@@ -22,10 +22,8 @@ import {
   FirestoreUsersRepository,
   createInboundStockTransactionFactory,
   createOrderProcessingTransactionFactory,
-  type FirestoreInboundStockTransactionClient,
 } from '../../electron/repositories';
 import { FirestoreOrderProcessingService } from '../../electron/services/order-processing.service';
-import type { FirestoreDocument, FirestoreWriteRequest } from '../../electron/services/firestore-rest';
 import {
   DEMO_PASSWORD,
   EmulatorHarness,
@@ -75,10 +73,7 @@ function sha256Of(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex').toUpperCase();
 }
 
-function applicationFor(
-  actor: ActorSession,
-  transactionClient: FirestoreInboundStockTransactionClient = actor.client,
-): ManagerApplication {
+function applicationFor(actor: ActorSession): ManagerApplication {
   const context = { client: actor.client, onWarning: () => undefined };
   return createManagerApplication({
     session: {
@@ -104,7 +99,7 @@ function applicationFor(
     orderRequestsRepository: new FirestoreOrderRequestsRepository(context),
     ordersRepository: new FirestoreOrdersRepository(context),
     stockLogsRepository: new FirestoreStockLogsRepository(context),
-    inboundStockTransactionFactory: createInboundStockTransactionFactory(transactionClient),
+    inboundStockTransactionFactory: createInboundStockTransactionFactory(actor.client),
     orderProcessing: new FirestoreOrderProcessingService(
       createOrderProcessingTransactionFactory(actor.client),
     ),
@@ -252,54 +247,54 @@ describe('Stage 15 inbound stock emulator: production transaction and current Ru
     assert.ok(beforeMedicine);
     const adminApplication = await prepareApplication(admin);
     const beforeRows = await listMovementRows(adminApplication, medicineId);
-    const realClient = admin.client;
-    const rejectAtCommit: FirestoreInboundStockTransactionClient = {
-      beginTransaction: () => realClient.beginTransaction(),
-      batchGetDocuments: (
-        paths: readonly string[],
-        transaction?: string,
-      ): Promise<readonly (FirestoreDocument | null)[]> =>
-        realClient.batchGetDocuments(paths, transaction),
-      commitWrites: async (
-        writes: readonly FirestoreWriteRequest[],
-        transaction?: string,
-      ): Promise<unknown> => {
-        // Change the trusted role after the transactional read but before the
-        // real Firestore commit. Its unchanged Rules must reject this commit.
-        await harness.seedUserProfile({ ...adminProfile, role: 'employee' });
-        try {
-          return await realClient.commitWrites(writes, transaction);
-        } finally {
-          await harness.seedUserProfile(adminProfile);
-        }
-      },
-      rollback: (transaction: string) => realClient.rollback(transaction),
-    };
-    const failingApplication = applicationFor(admin, rejectAtCommit);
-    const signedIn = await failingApplication.auth.signIn({
-      email: admin.email,
-      password: DEMO_PASSWORD,
-    });
-    assert.equal(signedIn.success, true);
 
+    // The trusted role is demoted BEFORE the receipt, so the transactional READ
+    // is performed by an already-demoted but still approved account: reading the
+    // catalog needs authentication only, while committing needs `isManager()`.
+    // The read asserted immediately below pins that asymmetry, so the
+    // `AUTHORIZATION_DENIED` from the receipt is the COMMIT being refused - not a
+    // refused read, which reaches the application layer as the same code.
+    await harness.seedUserProfile({ ...adminProfile, role: 'employee' });
+
+    // Explicit proof that the demoted caller can still READ this medicine under
+    // the active Phase 0 Rules. Without it, the refusal below could equally mean
+    // the transactional read was rejected.
+    const readAsDemoted = await admin.client.getDocument(`medicines/${medicineId}`);
+    assert.equal(
+      readAsDemoted.data['stock'],
+      beforeMedicine['stock'],
+      'the demoted account is still allowed to read the medicine catalog',
+    );
+
+    // Why the demotion is not moved to AFTER the read:
+    // Firestore documents that `get()` calls made by Security Rules while a
+    // transaction is in flight are part of that transaction's read set and hold
+    // locks - and `isManager()` issues exactly such a `get()` on `users/{uid}`.
+    // An out-of-band write to that document sequenced ahead of the commit would
+    // therefore contend with the open transaction.
+    //
+    // That is a HYPOTHESIS about this specific interleaving and was NOT measured
+    // here. It explains why this test demotes before the attempt instead of
+    // racing the commit; it is not something the assertions below establish.
+    let receipt: Awaited<ReturnType<typeof adminApplication.inboundStock.receiveInboundStock>>;
     try {
-      const receipt = await failingApplication.inboundStock.receiveInboundStock({
+      receipt = await adminApplication.inboundStock.receiveInboundStock({
         medicineId,
         quantity: 8,
       });
-
-      assert.equal(receipt.ok, false);
-      assert.equal(receipt.ok ? null : receipt.error.code, 'AUTHORIZATION_DENIED');
-      assert.deepEqual(await readStored(`medicines/${medicineId}`), beforeMedicine);
-      assert.deepEqual(await listMovementRows(adminApplication, medicineId), beforeRows);
     } finally {
       await harness.seedUserProfile(adminProfile);
     }
+
+    assert.equal(receipt.ok, false);
+    assert.equal(receipt.ok ? null : receipt.error.code, 'AUTHORIZATION_DENIED');
+    assert.deepEqual(await readStored(`medicines/${medicineId}`), beforeMedicine);
+    assert.deepEqual(await listMovementRows(adminApplication, medicineId), beforeRows);
   });
 
   it('uses the established Firestore Rules fingerprint unchanged', () => {
     const root = join(__dirname, '..', '..', '..');
-    const expected = '1FA3C6076BBA8DA4F0E10138B9E61E62257943C3C689B01964F4EAB402CDC63B';
+    const expected = '247135F671F53E09D3A34C3B6DC0F038F8865C9B5FF49B80CC6BAE28DE8F7FDA';
     const labRules = join(root, 'emulator-lab', 'firestore.rules');
     const androidRules = process.env['DRUG_MANAGER_ANDROID_RULES_PATH']
       ?? join('E:', 'programs and applications', 'mobile', 'drug', 'firestore.rules');

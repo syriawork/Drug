@@ -55,3 +55,17 @@ node --test dist/tests/firestore-rules-emulator.test.js
 | `scripts/start.mjs` | تشغيل المحاكيات يدويًا |
 | `scripts/run-functions-authorization-tests.mjs` | تشغيل اختبار callable عبر `emulators:exec`؛ الإيقاف تلقائي للمحاكيات التي بدأها |
 | `scripts/run-emulator-tests.mjs` | التحقق من بصمة القواعد ثم تشغيل الاختبار عبر `emulators:exec` |
+
+## هوية قواعد Phase 0 (نشر مشترك بين العميلين)
+
+`emulator-lab/firestore.rules` وملف `firestore.rules` في مشروع الأندرويد هما **نفس نص Phase 0** بايتًا ببايت، وهو نص المرشح المعتمد في `emulator-lab/candidates/firestore.rules.phase0`. الإعدادان `firebase.json` في المستودعين يشيران إلى هذا الملف عبر `firestore.rules`، لذا فإن أي `firebase deploy --only firestore:rules` من أي من العميلين يرفع النص نفسه.
+
+| العنصر | القيمة |
+| --- | --- |
+| SHA-256 | `247135f671f53e09d3a34c3b6dc0f038f8865c9b5ff49b80cc6bae28de8f7fda` |
+| الحجم / الأسطر | 6 230 بايت / 146 سطرًا (CRLF) |
+| مسار نشر سطح المكتب | `emulator-lab/firestore.rules` (عبر `firebase.json` → `firestore.rules`) |
+| مسار نشر الأندرويد | `mobile/drug/firestore.rules` (عبر `firebase.json` → `firestore.rules`) |
+| خط الأساس المنشور حاليًا | `emulator-lab/fixtures/firestore.rules.deployed-2026-11-01` — `1fa3c607…` (لم يتغير) |
+
+Phase 0 هو نص الإنتاج المنشور مع فصل الأدوار فقط: `isAdmin()` لـ `admin` وحدها، و`isManager()` للعمليات، مع السماح القديم بتسجيل الموظف لنفسه (`employee` / `pending` / `hasException == false`). لا يتضمن Phase 1 ولا Phase 2.

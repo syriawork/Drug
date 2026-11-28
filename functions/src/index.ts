@@ -7,6 +7,14 @@ import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { createAuthorizationService } from './auth/authorization';
 import { createAdminUserProfileReader } from './auth/user-profile';
 import { withSafeCallableErrors } from './callable/error-handling';
+import { EMPLOYEE_IDS_COLLECTION, employeeIdReservationId, ProfileCreationError } from './profile/employee-id';
+import {
+  buildNewUserProfile,
+  parseProfileCreationInput,
+  type CallerContext,
+  type ProfileCreationCommand,
+  type ProfileRole,
+} from './profile/profile-creation';
 
 if (getApps().length === 0) {
   initializeApp();
@@ -429,6 +437,104 @@ export const authorizationProbe = onCall(async (request) =>
         break;
     }
     return { capability, granted: true };
+  }),
+);
+
+/**
+ * Reads the caller's verified role, or `null` when no usable profile exists yet.
+ *
+ * Deliberately separate from `authorization.requireApprovedEmployee`: the whole
+ * point of self-registration is that the caller has NO profile, so an approved
+ * profile cannot be required here. The role decides exactly one thing - whether
+ * this caller may provision ANOTHER account.
+ */
+async function readCallerRole(uid: string): Promise<ProfileRole | null> {
+  const snapshot = await firestore.collection('users').doc(uid).get();
+  if (!snapshot.exists) {
+    return null;
+  }
+  const role = (snapshot.data() ?? {})['role'];
+  return role === 'admin' || role === 'assistant' || role === 'employee' ? role : null;
+}
+
+/** Parses the payload, translating the module's errors onto `HttpsError`. */
+function readProfileCreationCommand(caller: CallerContext, data: unknown): ProfileCreationCommand {
+  try {
+    return parseProfileCreationInput(caller, data);
+  } catch (error: unknown) {
+    if (error instanceof ProfileCreationError) {
+      throw new HttpsError(error.status, error.message, { code: error.code });
+    }
+    throw error;
+  }
+}
+
+/**
+ * The TRUSTED profile-creation operation (owner decision: employeeId uniqueness).
+ *
+ * Clients may no longer create `users/{uid}` directly - `firestore.rules` refuses
+ * every client create - so this callable is the only creation path. It runs one
+ * Firestore transaction that:
+ *   1. reads `users/{targetUid}` (a second profile for the same uid is refused);
+ *   2. reads `employee_ids/{sha256(employeeId)}` (a taken id is refused);
+ *   3. creates BOTH documents, so a failure leaves neither a partial profile nor
+ *      an orphaned reservation, and two concurrent attempts for one id cannot
+ *      both commit.
+ *
+ * Admins keep their existing powers: only an `admin` may name another uid, and
+ * only an admin may choose a role or status. Self-registration is always
+ * `employee`/`pending`.
+ */
+export const createUserProfile = onCall(async (request) =>
+  withSafeCallableErrors('createUserProfile', async () => {
+    const callerUid = request.auth?.uid;
+    if (typeof callerUid !== 'string' || callerUid.length === 0) {
+      throw new HttpsError('unauthenticated', 'Authentication is required.', {
+        code: 'authentication-required',
+      });
+    }
+
+    const command = readProfileCreationCommand(
+      { uid: callerUid, role: await readCallerRole(callerUid) },
+      request.data,
+    );
+
+    const profileRef = firestore.collection('users').doc(command.targetUid);
+    const reservationRef = firestore
+      .collection(EMPLOYEE_IDS_COLLECTION)
+      .doc(employeeIdReservationId(command.employeeId));
+
+    return firestore.runTransaction(async (transaction) => {
+      const reservationSnapshot = await transaction.get(reservationRef);
+      const profileSnapshot = await transaction.get(profileRef);
+
+      if (profileSnapshot.exists) {
+        throw new HttpsError('already-exists', 'A profile already exists for this account.', {
+          code: 'profile-exists',
+        });
+      }
+      if (reservationSnapshot.exists) {
+        // The owner uid is deliberately NOT returned: the caller learns that the
+        // id is taken, not who took it.
+        throw new HttpsError('already-exists', 'This employee id is already registered.', {
+          code: 'employee-id-taken',
+        });
+      }
+
+      transaction.create(profileRef, buildNewUserProfile(command));
+      transaction.create(reservationRef, {
+        employeeId: command.employeeId,
+        uid: command.targetUid,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      return {
+        uid: command.targetUid,
+        employeeId: command.employeeId,
+        role: command.role,
+        status: command.status,
+      };
+    });
   }),
 );
 

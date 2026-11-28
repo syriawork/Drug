@@ -13,10 +13,21 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    function isAdmin() {
-      // Check if user has 'admin' or 'assistant' role in their user document
+    function hasUserDocument() {
       return isAuthenticated() &&
-             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    // ADMINISTRATOR: user-account management only (Phase 0 role split).
+    function isAdmin() {
+      return hasUserDocument() && getUserData().role == 'admin';
+    }
+
+    // MANAGER: the operational workflows (inventory, orders, stock movements,
+    // order requests, settings) stay open to an assistant. This is NOT a
+    // user-administration capability.
+    function isManager() {
+      return hasUserDocument() &&
              (getUserData().role == 'admin' || getUserData().role == 'assistant');
     }
 
@@ -36,7 +47,7 @@ service cloud.firestore {
     // Users: Profiles and roles
     match /users/{userId} {
       // Employees can read their own profile; admins/assistants can read all
-      allow read: if isOwner(userId) || isAdmin();
+      allow read: if isOwner(userId) || isManager();
 
       // New users can create their own profile as 'employee' and 'pending'
       allow create: if isOwner(userId) &&
@@ -47,7 +58,28 @@ service cloud.firestore {
 
       // Admins can update any user profile.
       // Employees can update their own profile, but ONLY fields ['name', 'status']. They CANNOT change role, employeeId, uid, hasException, or any lastOrder* field.
-      allow update: if isAdmin() || (
+      allow update: if isAdmin() ||
+        // ORDER PROCESSING (manager): the summary the processor owns.
+        // hasException may only be CONSUMED here; granting it stays admin-only.
+        (isManager() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'hasException', 'lastOrderId', 'lastOrderDate', 'lastOrderMonthYear',
+            'lastOrderStatus', 'lastOrderIsException'
+          ]) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'hasException', 'lastOrderId', 'lastOrderDate', 'lastOrderMonthYear',
+            'lastOrderStatus', 'lastOrderIsException'
+          ]) &&
+          ((('uid' in resource.data) && request.resource.data.uid == resource.data.uid) ||
+            (!('uid' in resource.data) && !('uid' in request.resource.data))) &&
+          ((('employeeId' in resource.data) && request.resource.data.employeeId == resource.data.employeeId) ||
+            (!('employeeId' in resource.data) && !('employeeId' in request.resource.data))) &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.status == resource.data.status &&
+          (!('hasException' in request.resource.data.diff(resource.data).affectedKeys()) ||
+            (request.resource.data.hasException == false &&
+             request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastOrderId'])))
+        ) || (
         isOwner(userId) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'status']) &&
         request.resource.data.role == resource.data.role &&
@@ -68,28 +100,28 @@ service cloud.firestore {
       allow read: if isAuthenticated();
 
       // Only admins/assistants can create, update, or delete medicines/stock
-      allow write: if isAdmin();
+      allow write: if isManager();
     }
 
     // Orders: Finalized medicine orders
     match /orders/{orderId} {
       // Users can read their own orders; admins/assistants can read all
-      allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow read: if isManager() || (isAuthenticated() && resource.data.userId == request.auth.uid);
 
       // Only admins/assistants can create, update, or delete orders
-      allow write: if isAdmin();
+      allow write: if isManager();
     }
 
     // Stock Logs: Audit trail for inventory movements
     match /stock_logs/{logId} {
       // Only admins/assistants can read, create, update, or delete stock logs
-      allow read, write: if isAdmin();
+      allow read, write: if isManager();
     }
 
     // Order Requests: Trusted submission path for employee orders
     match /order_requests/{requestId} {
       // Employees can read their own requests to monitor status; admins/assistants can read all
-      allow read: if isAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+      allow read: if isManager() || (isAuthenticated() && resource.data.uid == request.auth.uid);
 
       // Approved employees can create new pending requests for themselves
       allow create: if isApproved() &&
@@ -99,7 +131,7 @@ service cloud.firestore {
         request.resource.data.keys().hasOnly(['uid', 'items', 'status', 'requestDate']);
 
       // Only admins/assistants can update or delete requests
-      allow update, delete: if isAdmin();
+      allow update, delete: if isManager();
     }
 
     // Settings: System configuration
@@ -108,7 +140,7 @@ service cloud.firestore {
       allow read: if isAuthenticated();
 
       // Only admins/assistants can update settings
-      allow write: if isAdmin();
+      allow write: if isManager();
     }
   }
 }

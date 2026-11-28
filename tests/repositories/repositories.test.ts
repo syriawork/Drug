@@ -504,7 +504,9 @@ describe('Stage 5B/M: submitPendingRequest satisfies the rules create clause', (
       () => repositories.requests.submitPendingRequest({
         requestId: 'request-stable-test-2',
         uid: 'u1',
-        items: [],
+        // A VALID payload: this case is about translating the server's 403, not
+        // about payload validation (which refuses an empty list before any I/O).
+        items: [{ medicineId: 'm1', medicineName: 'x', quantity: 1 }],
       }),
       (error: unknown) => error instanceof DomainError && error.kind === 'NOT_AUTHORIZED',
     );

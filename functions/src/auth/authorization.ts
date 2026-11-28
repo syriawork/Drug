@@ -71,6 +71,10 @@ export function createAuthorizationService(
     }, options.diagnostics);
   }
 
+  // User and administrator account management is reserved for `admin`. An
+  // assistant is a MANAGER (operational workflows) but not an administrator.
+  const isAdministrator = (caller: AuthenticatedCaller): boolean =>
+    caller.profile.role === 'admin';
   const isManager = (caller: AuthenticatedCaller): boolean =>
     caller.profile.role === 'admin' || caller.profile.role === 'assistant';
 
@@ -78,7 +82,7 @@ export function createAuthorizationService(
     requireApprovedEmployee: (request: CallableRequestContext): Promise<AuthenticatedCaller> =>
       authorize('requireApprovedEmployee', request, (caller) => caller.profile.status === 'approved'),
     requireAdministrator: (request: CallableRequestContext): Promise<AuthenticatedCaller> =>
-      authorize('requireAdministrator', request, isManager),
+      authorize('requireAdministrator', request, isAdministrator),
     requireAssistant: (request: CallableRequestContext): Promise<AuthenticatedCaller> =>
       authorize('requireAssistant', request, isManager),
   });

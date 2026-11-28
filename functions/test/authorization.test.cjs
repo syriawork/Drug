@@ -84,10 +84,15 @@ describe('callable authentication and authorization foundation', () => {
     assert.equal(caller.profile.role, 'admin');
   });
 
-  it('allows an assistant through the same manager Rules capability', async () => {
+  it('allows an assistant through the assistant operational capability', async () => {
     const service = createService(async () => profile({ role: 'assistant', status: 'pending' }));
     const caller = await service.requireAssistant(request);
     assert.equal(caller.profile.role, 'assistant');
+  });
+
+  it('DENIES an assistant the administrator (user-management) capability', async () => {
+    const service = createService(async () => profile({ role: 'assistant', status: 'approved' }));
+    await expectHttpsError(service.requireAdministrator(request), 'permission-denied');
   });
 
   it('denies an employee administrator-only authorization attempt', async () => {
@@ -107,7 +112,7 @@ describe('callable authentication and authorization foundation', () => {
   });
 
   it('loads the profile again so a changed role takes effect on the next check', async () => {
-    let currentProfile = profile({ role: 'assistant' });
+    let currentProfile = profile({ role: 'admin' });
     const service = createService(async () => currentProfile);
     await service.requireAdministrator(request);
     currentProfile = profile({ role: 'employee' });

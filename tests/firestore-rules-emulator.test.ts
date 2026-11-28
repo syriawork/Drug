@@ -68,6 +68,8 @@ const suiteDocuments: readonly string[] = [
   'order_requests/req-fresh-attempt',
   'order_requests/req-fresh-valid',
   // --- Stage 5A (updateMask / server timestamps) ---
+  'medicines/med-assistant-ops',
+  'orders/order-assistant-created',
   'medicines/med-mask-partial',
   'medicines/med-mask-multi',
   'medicines/med-mask-nested',
@@ -247,6 +249,21 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
     assert.fail(`${testCase}: the emulator ALLOWED an operation that Firestore Security Rules deny`);
   }
 
+  /**
+   * Creates an order request the way the APPLICATION does: through
+   * `commitWrites`, so `requestDate` is a real Firestore server timestamp. A
+   * PATCH/POST carrying a client string is no longer a valid payload (D4).
+   */
+  const createRequest = (
+    client: ActorSession['client'],
+    requestId: string,
+    fields: Record<string, unknown>,
+  ): Promise<unknown> => client.commitWrites([{
+    relativePath: `order_requests/${requestId}`,
+    data: { ...fields, requestDate: SERVER_TIMESTAMP },
+    kind: 'create',
+  }]);
+
   // ============================================================ rules identity
 
   describe('rules source of truth', () => {
@@ -310,6 +327,20 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         matched: true,
       });
     });
+
+    it('denies an unauthenticated USER-MANAGEMENT write and changes nothing', async () => {
+      const raw = await harness.rawRequest(`users/${approvalTargetUid}`, {
+        method: 'PATCH',
+        token: null,
+        body: { fields: { status: { stringValue: 'approved' } } },
+      });
+      assert.ok(
+        raw.status === 401 || raw.status === 403,
+        `an unauthenticated user-management write must be denied, received HTTP ${raw.status}`,
+      );
+      const stored = await harness.readAsEmulatorOwner(`users/${approvalTargetUid}`);
+      assert.equal(stored?.['status'], 'pending', 'the refused write must not change the account');
+    });
   });
 
   // =================================================================== ADMIN
@@ -332,7 +363,11 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         'admin updates a foreign user status to approved',
         'admin',
         `PATCH users/${approvalTargetUid} {status: approved}`,
-        admin.client.patchDocument(`users/${approvalTargetUid}`, { status: 'approved' }),
+        admin.client.patchDocument(
+          `users/${approvalTargetUid}`,
+          { status: 'approved' },
+          { updateMaskPaths: ['status'] },
+        ),
       ) as FirestoreDocument;
 
       context.diagnostic(`admin PATCH users/${approvalTargetUid} -> 200 (status=${String(document.data['status'])})`);
@@ -394,7 +429,7 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
 
   // =============================================================== ASSISTANT
 
-  describe('assistant authorization (role = assistant counts as isAdmin())', () => {
+  describe('assistant authorization (operational manager, NOT an administrator)', () => {
     it('reads a foreign user profile and the admin-only stock_logs collection', async () => {
       const foreign = await expectAllowed(
         'assistant reads a foreign users/{uid} document',
@@ -412,7 +447,7 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
       );
     });
 
-    it('writes the admin-only stock_logs collection', async () => {
+    it('writes the stock_logs audit collection', async () => {
       await expectAllowed(
         'assistant creates stock_logs/log-assistant',
         'assistant',
@@ -423,6 +458,40 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
           'log-assistant',
         ),
       );
+    });
+
+    it('KEEPS its operational permissions on inventory, settings and orders', async (context) => {
+      await expectAllowed(
+        'assistant creates medicines/med-assistant-ops',
+        'assistant',
+        'POST medicines?documentId=med-assistant-ops',
+        assistant.client.createDocument(
+          'medicines',
+          { name: 'أموكسيسيلين', stock: 4, maxQuantity: 2 },
+          'med-assistant-ops',
+        ),
+      );
+      await expectAllowed(
+        'assistant updates settings/schedule',
+        'assistant',
+        'PATCH settings/schedule {openTime}',
+        assistant.client.patchDocument(
+          'settings/schedule',
+          { openTime: '07:00' },
+          { updateMaskPaths: ['openTime'] },
+        ),
+      );
+      await expectAllowed(
+        'assistant creates orders/order-assistant-created',
+        'assistant',
+        'POST orders?documentId=order-assistant-created',
+        assistant.client.createDocument(
+          'orders',
+          { userId: employeeAUid, items: ['med-1'], total: 2.5, status: 'final' },
+          'order-assistant-created',
+        ),
+      );
+      context.diagnostic('assistant operational writes stay permitted; only user administration is admin-only');
     });
   });
 
@@ -467,6 +536,47 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         'employeeA',
         'GET settings/schedule',
         employeeA.client.getDocument('settings/schedule'),
+      );
+    });
+
+    it('DENIES the catalog and settings to a PENDING account (D1)', async (context) => {
+      const catalog = await expectDenied(
+        'pending employeePending reads medicines/med-1',
+        'employeePending',
+        'GET medicines/med-1',
+        employeePending.client.getDocument('medicines/med-1'),
+      );
+      const settings = await expectDenied(
+        'pending employeePending reads settings/schedule',
+        'employeePending',
+        'GET settings/schedule',
+        employeePending.client.getDocument('settings/schedule'),
+      );
+      context.diagnostic(
+        `pending reads -> medicines HTTP ${catalog.httpStatus}, settings HTTP ${settings.httpStatus}`,
+      );
+    });
+
+    it('DENIES the catalog and settings to a REJECTED account (D1)', async () => {
+      // An earlier transition test reset this account to `pending`; restore the
+      // rejected state this assertion is about.
+      await admin.client.patchDocument(
+        `users/${employeeRejectedUid}`,
+        { status: 'rejected' },
+        { updateMaskPaths: ['status'] },
+      );
+
+      await expectDenied(
+        'rejected employeeRejected reads medicines/med-1',
+        'employeeRejected',
+        'GET medicines/med-1',
+        employeeRejected.client.getDocument('medicines/med-1'),
+      );
+      await expectDenied(
+        'rejected employeeRejected reads settings/schedule',
+        'employeeRejected',
+        'GET settings/schedule',
+        employeeRejected.client.getDocument('settings/schedule'),
       );
     });
 
@@ -759,9 +869,69 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
       );
     });
 
-    it('creates its own profile as employee/pending (create rule satisfied)', async () => {
-      const created = await expectAllowed(
-        'new user creates own profile (employee, pending, hasException=false)',
+    it('denies a profile carrying a field outside the self-registration set (D3)', async () => {
+      await expectDenied(
+        'new user creates own profile with a lastOrder* summary field',
+        'employeeFresh',
+        `POST users?documentId=${employeeFreshUid} {lastOrderId}`,
+        employeeFresh.client.createDocument(
+          'users',
+          {
+            uid: employeeFreshUid,
+            name: 'منتدب',
+            employeeId: 'EMP-200',
+            role: 'employee',
+            status: 'pending',
+            hasException: false,
+            lastOrderId: 'forged-order',
+          },
+          employeeFreshUid,
+        ),
+      );
+    });
+
+    it('denies a profile missing a required field (D3)', async () => {
+      await expectDenied(
+        'new user creates own profile without a name',
+        'employeeFresh',
+        `POST users?documentId=${employeeFreshUid} {no name}`,
+        employeeFresh.client.createDocument(
+          'users',
+          { uid: employeeFreshUid, employeeId: 'EMP-200', role: 'employee', status: 'pending', hasException: false },
+          employeeFreshUid,
+        ),
+      );
+    });
+
+    it('denies a profile with an empty name or employeeId (D3)', async () => {
+      await expectDenied(
+        'new user creates own profile with an empty name',
+        'employeeFresh',
+        `POST users?documentId=${employeeFreshUid} {empty name}`,
+        employeeFresh.client.createDocument(
+          'users',
+          { uid: employeeFreshUid, name: '', employeeId: 'EMP-200', role: 'employee', status: 'pending', hasException: false },
+          employeeFreshUid,
+        ),
+      );
+      await expectDenied(
+        'new user creates own profile with an empty employeeId',
+        'employeeFresh',
+        `POST users?documentId=${employeeFreshUid} {empty employeeId}`,
+        employeeFresh.client.createDocument(
+          'users',
+          { uid: employeeFreshUid, name: 'موظف جديد', employeeId: '', role: 'employee', status: 'pending', hasException: false },
+          employeeFreshUid,
+        ),
+      );
+    });
+
+    it('refuses even a WELL-FORMED direct create: provisioning is server-only', async () => {
+      // employeeId is globally unique and only the trusted `createUserProfile`
+      // callable can reserve it. The old employee/pending payload is now refused
+      // like any other direct create, so this bypass is closed for everyone.
+      await expectDenied(
+        'new user direct-creates own employee/pending profile',
         'employeeFresh',
         `POST users?documentId=${employeeFreshUid}`,
         employeeFresh.client.createDocument(
@@ -769,10 +939,58 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
           { uid: employeeFreshUid, name: 'موظف جديد', employeeId: 'EMP-200', role: 'employee', status: 'pending', hasException: false },
           employeeFreshUid,
         ),
-      ) as FirestoreDocument;
+      );
 
-      assert.equal(created.data['role'], 'employee');
-      assert.equal(created.data['status'], 'pending');
+      assert.equal(
+        await harness.readAsEmulatorOwner(`users/${employeeFreshUid}`),
+        null,
+        'a refused direct create must leave no profile behind',
+      );
+    });
+  });
+
+  // ======================================== employee-id reservations (owner-only)
+
+  describe('employee-id reservation documents are server-only', () => {
+    const reservationId = 'stage3-reservation-probe';
+
+    it('denies every direct client read, create, update and delete', async () => {
+      await expectDenied(
+        'admin reads employee_ids/{id}',
+        'admin',
+        `GET employee_ids/${reservationId}`,
+        admin.client.getDocument(`employee_ids/${reservationId}`),
+      );
+      await expectDenied(
+        'admin creates employee_ids/{id}',
+        'admin',
+        `POST employee_ids?documentId=${reservationId}`,
+        admin.client.createDocument(
+          'employee_ids',
+          { employeeId: 'EMP-999', uid: employeeAUid },
+          reservationId,
+        ),
+      );
+      await expectDenied(
+        'admin updates employee_ids/{id}',
+        'admin',
+        `PATCH employee_ids/${reservationId}`,
+        admin.client.patchDocument(
+          `employee_ids/${reservationId}`,
+          { uid: employeeAUid },
+          { updateMaskPaths: ['uid'] },
+        ),
+      );
+
+      const deletion = await harness.rawRequest(`employee_ids/${reservationId}`, {
+        method: 'DELETE',
+        token: admin.idToken,
+      });
+      assert.ok(
+        deletion.status === 401 || deletion.status === 403,
+        `an admin must not delete a reservation directly (HTTP ${deletion.status})`,
+      );
+      assert.equal(await harness.readAsEmulatorOwner(`employee_ids/${reservationId}`), null);
     });
   });
 
@@ -784,22 +1002,23 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         uid,
         items: [{ medicineId: 'med-1', quantity: 2 }],
         status: 'pending',
-        requestDate: new Date().toISOString(),
       });
 
-      const created = await expectAllowed(
+      await expectAllowed(
         'approved employeeA creates order_requests/req-a-valid',
         'employeeA',
         'POST order_requests?documentId=req-a-valid',
-        employeeA.client.createDocument('order_requests', payload(employeeAUid), 'req-a-valid'),
-      ) as FirestoreDocument;
-      assert.equal(created.data['uid'], employeeAUid);
+        createRequest(employeeA.client, 'req-a-valid', payload(employeeAUid)),
+      );
+
+      const created = await harness.readAsEmulatorOwner('order_requests/req-a-valid');
+      assert.equal(created?.['uid'], employeeAUid);
 
       const error = await expectDenied(
         'pending employeePending creates the IDENTICAL payload',
         'employeePending',
         'POST order_requests?documentId=req-pending-attempt',
-        employeePending.client.createDocument('order_requests', payload(employeePendingUid), 'req-pending-attempt'),
+        createRequest(employeePending.client, 'req-pending-attempt', payload(employeePendingUid)),
       );
       context.diagnostic(
         `employeeA (status=approved) -> HTTP 200 while employeePending (status=pending) -> HTTP ${error.httpStatus} `
@@ -812,17 +1031,12 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         'employeeA creates order_requests/req-a-extra-key with an extra field',
         'employeeA',
         'POST order_requests?documentId=req-a-extra-key',
-        employeeA.client.createDocument(
-          'order_requests',
-          {
-            uid: employeeAUid,
-            items: [{ medicineId: 'med-1', quantity: 1 }],
-            status: 'pending',
-            requestDate: new Date().toISOString(),
-            adminNote: 'حقل غير مسموح',
-          },
-          'req-a-extra-key',
-        ),
+        createRequest(employeeA.client, 'req-a-extra-key', {
+          uid: employeeAUid,
+          items: [{ medicineId: 'med-1', quantity: 1 }],
+          status: 'pending',
+          adminNote: 'حقل غير مسموح',
+        }),
       );
     });
 
@@ -831,16 +1045,11 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         'employeeA creates order_requests/req-a-wrong-status with status=approved',
         'employeeA',
         'POST order_requests?documentId=req-a-wrong-status',
-        employeeA.client.createDocument(
-          'order_requests',
-          {
-            uid: employeeAUid,
-            items: [{ medicineId: 'med-1', quantity: 1 }],
-            status: 'approved',
-            requestDate: new Date().toISOString(),
-          },
-          'req-a-wrong-status',
-        ),
+        createRequest(employeeA.client, 'req-a-wrong-status', {
+          uid: employeeAUid,
+          items: [{ medicineId: 'med-1', quantity: 1 }],
+          status: 'approved',
+        }),
       );
     });
 
@@ -849,16 +1058,98 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         'employeeA creates order_requests/req-a-wrong-uid for employeeB',
         'employeeA',
         'POST order_requests?documentId=req-a-wrong-uid',
-        employeeA.client.createDocument(
-          'order_requests',
-          {
-            uid: employeeBUid,
+        createRequest(employeeA.client, 'req-a-wrong-uid', {
+          uid: employeeBUid,
+          items: [{ medicineId: 'med-1', quantity: 1 }],
+          status: 'pending',
+        }),
+      );
+    });
+
+    it('denies an EMPTY item list (D4)', async () => {
+      await expectDenied(
+        'employeeA creates order_requests/req-a-empty-items',
+        'employeeA',
+        'POST order_requests?documentId=req-a-empty-items',
+        createRequest(employeeA.client, 'req-a-empty-items', {
+          uid: employeeAUid,
+          items: [],
+          status: 'pending',
+        }),
+      );
+    });
+
+    it('denies more than five raw lines (D4)', async () => {
+      await expectDenied(
+        'employeeA creates order_requests/req-a-too-many',
+        'employeeA',
+        'POST order_requests?documentId=req-a-too-many',
+        createRequest(employeeA.client, 'req-a-too-many', {
+          uid: employeeAUid,
+          items: Array.from({ length: 6 }, (_, index) => ({ medicineId: `med-${index}`, quantity: 1 })),
+          status: 'pending',
+        }),
+      );
+    });
+
+    it('denies a non-positive or fractional quantity (D4)', async () => {
+      const cases: readonly (readonly [string, number])[] = [
+        ['negative', -500],
+        ['zero', 0],
+        ['fractional', 1.5],
+      ];
+      for (const [label, quantity] of cases) {
+        await expectDenied(
+          `employeeA creates order_requests/req-a-bad-quantity-${label}`,
+          'employeeA',
+          `POST order_requests?documentId=req-a-bad-quantity-${label}`,
+          createRequest(employeeA.client, `req-a-bad-quantity-${label}`, {
+            uid: employeeAUid,
+            items: [{ medicineId: 'med-1', quantity }],
+            status: 'pending',
+          }),
+        );
+      }
+    });
+
+    it('denies an invalid medicine identifier or an unknown line field (D4)', async () => {
+      await expectDenied(
+        'employeeA creates order_requests/req-a-bad-medicine-id',
+        'employeeA',
+        'POST order_requests?documentId=req-a-bad-medicine-id',
+        createRequest(employeeA.client, 'req-a-bad-medicine-id', {
+          uid: employeeAUid,
+          items: [{ medicineId: 'not a valid id', quantity: 1 }],
+          status: 'pending',
+        }),
+      );
+      await expectDenied(
+        'employeeA creates order_requests/req-a-extra-item-key',
+        'employeeA',
+        'POST order_requests?documentId=req-a-extra-item-key',
+        createRequest(employeeA.client, 'req-a-extra-item-key', {
+          uid: employeeAUid,
+          items: [{ medicineId: 'med-1', quantity: 1, forged: true }],
+          status: 'pending',
+        }),
+      );
+    });
+
+    it('denies a client-supplied requestDate (D4)', async () => {
+      await expectDenied(
+        'employeeA creates order_requests/req-a-client-date',
+        'employeeA',
+        'POST order_requests?documentId=req-a-client-date',
+        employeeA.client.commitWrites([{
+          relativePath: 'order_requests/req-a-client-date',
+          data: {
+            uid: employeeAUid,
             items: [{ medicineId: 'med-1', quantity: 1 }],
             status: 'pending',
-            requestDate: new Date().toISOString(),
+            requestDate: '2026-01-01T00:00:00.000Z',
           },
-          'req-a-wrong-uid',
-        ),
+          kind: 'create',
+        }]),
       );
     });
 
@@ -891,20 +1182,22 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
 
   describe('approval changes authorization for the very same ID token', () => {
     it('cannot create an order_request while its status is pending', async () => {
+      // The profile is created by the TRUSTED provisioning path (the callable uses
+      // the Admin SDK, which this fixture bypass represents); a client create is
+      // no longer permitted at all.
+      await harness.seedUserProfile({
+        uid: employeeFreshUid, name: 'موظف جديد', employeeId: 'EMP-200', role: 'employee', status: 'pending', hasException: false,
+      });
+
       await expectDenied(
         'pending employeeFresh creates order_requests/req-fresh-attempt',
         'employeeFresh',
         'POST order_requests?documentId=req-fresh-attempt',
-        employeeFresh.client.createDocument(
-          'order_requests',
-          {
-            uid: employeeFreshUid,
-            items: [{ medicineId: 'med-1', quantity: 1 }],
-            status: 'pending',
-            requestDate: new Date().toISOString(),
-          },
-          'req-fresh-attempt',
-        ),
+        createRequest(employeeFresh.client, 'req-fresh-attempt', {
+          uid: employeeFreshUid,
+          items: [{ medicineId: 'med-1', quantity: 1 }],
+          status: 'pending',
+        }),
       );
     });
 
@@ -924,27 +1217,23 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
     });
 
     it('can create an order_request after approval without re-authenticating', async (context) => {
-      const created = await expectAllowed(
+      await expectAllowed(
         'approved employeeFresh creates order_requests/req-fresh-valid',
         'employeeFresh',
         'POST order_requests?documentId=req-fresh-valid',
-        employeeFresh.client.createDocument(
-          'order_requests',
-          {
-            uid: employeeFreshUid,
-            items: [{ medicineId: 'med-1', quantity: 1 }],
-            status: 'pending',
-            requestDate: new Date().toISOString(),
-          },
-          'req-fresh-valid',
-        ),
-      ) as FirestoreDocument;
+        createRequest(employeeFresh.client, 'req-fresh-valid', {
+          uid: employeeFreshUid,
+          items: [{ medicineId: 'med-1', quantity: 1 }],
+          status: 'pending',
+        }),
+      );
 
       context.diagnostic(
         'the ID token was issued while the user was still pending, so the Rules must have '
         + 're-read users/{uid}.status from Firestore on this request',
       );
-      assert.equal(created.data['uid'], employeeFreshUid);
+      const created = await harness.readAsEmulatorOwner('order_requests/req-fresh-valid');
+      assert.equal(created?.['uid'], employeeFreshUid);
     });
   });
 
@@ -1100,8 +1389,10 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
       const forgedToken = `${Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')}.`
         + `${Buffer.from(JSON.stringify({ user_id: 'forged-uid', aud: environment.projectId })).toString('base64url')}.`;
 
-      // The catalog is readable by any authenticated principal, so the emulator
-      // answers 200: it accepted the CLAIMED identity, it did not verify it.
+      // The catalog is readable by any APPROVED account (D1), and `forged-uid`
+      // has no profile at all, so even the catalog is refused. What this still
+      // shows is that the emulator accepted the CLAIMED identity without
+      // verifying its signature - and that the claim earned nothing.
       const catalog = await harness.rawRequest('medicines/med-1', { method: 'GET', token: forgedToken });
 
       // users/{employeeBUid}: isOwner(employeeBUid) is false and isAdmin() is false
@@ -1125,12 +1416,16 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
       const foreignProfileError = readServerError(foreignProfile.body);
       context.diagnostic(
         'forged token (user_id="forged-uid", alg=none, empty signature) -> '
-        + `medicines=${catalog.status} (catalog is open to any authenticated principal), `
+        + `medicines=${catalog.status} (catalog requires an approved profile), `
         + `users/${employeeBUid}=${foreignProfile.status} (${foreignProfileError.message ?? 'no message'}), `
         + `stock_logs=${stockLogs.status}, settings PATCH=${settingsWrite.status}`,
       );
 
-      assert.equal(catalog.status, 200, 'the emulator accepts the claimed identity without verifying the signature');
+      assert.equal(
+        catalog.status,
+        403,
+        'a claimed identity with no approved profile earns no catalog access',
+      );
 
       assert.equal(
         foreignProfile.status,
@@ -1159,7 +1454,7 @@ describe('Stage 3 - Firestore REST on the REAL emulators, authorized by the Andr
         testCase: 'forged token is an unknown principal with no privilege',
         actor: 'forged-token (no users/forged-uid document)',
         request: 'GET users/{employeeBUid}, GET stock_logs/log-1, PATCH settings/schedule',
-        expected: '200 (catalog), 403, 403, 403 and no write took effect',
+        expected: '403, 403, 403, 403 and no write took effect',
         observed: `${catalog.status}, ${foreignProfile.status}, ${stockLogs.status}, ${settingsWrite.status}`,
         matched: true,
       });

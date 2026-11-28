@@ -265,6 +265,8 @@ describe('Stage 7 requirement 8: the renderer cannot invoke an arbitrary channel
       IPC_CHANNELS.orderRequestsList,
       IPC_CHANNELS.orderRequestsGet,
       IPC_CHANNELS.orderRequestsSubmit,
+      IPC_CHANNELS.orderRequestsListUnresolved,
+      IPC_CHANNELS.orderRequestsResume,
       IPC_CHANNELS.settingsGet,
       // Stage 12 added the READ-ONLY history channel. It sits next to
       // `ordersProcess` in the assertion because it is the same resource; it is
@@ -285,17 +287,33 @@ describe('Stage 7 requirement 8: the renderer cannot invoke an arbitrary channel
     // expression. `invoke(someVariable)` is how an arbitrary-channel escape
     // would be introduced.
     const invokeCalls = [...preload.matchAll(/ipcRenderer\.invoke\(([^,)]+)/g)].map((match) => match[1]?.trim());
-    // Stage 7 added five application operations; Stage 9 added `users.update`;
-    // Stage 10 added `medicines.updateMaxQuantity`; Stage 11 added
-    // `orderRequests.get`; Stage 12 added `orders.list`; Stage 23 added
-    // `orders.loadMore`; Stage 15 added the
-    // named inbound receipt; Stage 16 adds employee submission; Stage 17 adds
-    // one payload-free personal history read; Stage 19 adds the selected-order
-    // movement read.
-    assert.equal(invokeCalls.length, 21, 'the preload must have exactly twenty-one invoke call sites');
     for (const argument of invokeCalls) {
       assert.match(argument ?? '', /^[A-Z][A-Z0-9_]*$/, `channel must be a constant, found: ${String(argument)}`);
     }
+
+    // The channels the preload actually invokes are compared with the
+    // authoritative registry in BOTH directions. A registered channel that the
+    // preload never invokes is a missing bridge operation; a channel the preload
+    // invokes without the registry declaring it is an unknown surface. The former
+    // hard-coded count (21) could only ever describe one side of that comparison,
+    // and it went stale twice while this file stayed green elsewhere.
+    const declared = new Map<string, string>(
+      [...preload.matchAll(/const ([A-Z][A-Z0-9_]*) = '(drug-manager:[a-z:-]+)';/g)]
+        .map((match): [string, string] => [match[1] ?? '', match[2] ?? '']),
+    );
+    const invokedChannels = invokeCalls.map((argument) => {
+      const channel = declared.get(argument ?? '');
+      if (channel === undefined) {
+        assert.fail(`the preload invokes a channel constant it never declares: ${String(argument)}`);
+      }
+      return channel;
+    });
+    assert.equal(
+      new Set(invokedChannels).size,
+      invokedChannels.length,
+      'the preload must not invoke one channel from two call sites',
+    );
+    assert.deepEqual([...new Set(invokedChannels)].sort(), [...listIpcChannelNames()].sort());
   });
 
   it('keeps the preload channel list and the main-process list in lockstep', () => {
@@ -412,7 +430,7 @@ describe('Stage 7 requirement 1: the renderer-facing API exposes no token', () =
     // would have to appear in this list, and the list is asserted exhaustively.
     const api = createDrugManagerApi(async () => null);
     assert.deepEqual(Object.keys(api).sort(), [
-      'apiVersion', 'auth', 'getAppStatus', 'medicines', 'orderRequests', 'orders', 'settings', 'stockLogs', 'users',
+      'apiVersion', 'auth', 'backup', 'getAppStatus', 'medicines', 'orderRequests', 'orders', 'settings', 'stockLogs', 'users',
     ]);
     assert.deepEqual(Object.keys(api.auth).sort(), ['getState', 'signIn', 'signOut']);
   });

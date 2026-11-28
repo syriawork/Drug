@@ -28,6 +28,17 @@ const ADMIN: FakeSafeAuthState = {
   role: 'admin',
 };
 
+/** An assistant: operational pages, but NO user-account administration. */
+const ASSISTANT: FakeSafeAuthState = {
+  authenticated: true,
+  uid: 'uid-assistant',
+  email: 'assistant@example.com',
+  emailVerified: true,
+  expirationTimeIso: '2026-10-01T09:00:00.000Z',
+  displayName: 'مساعد',
+  role: 'assistant',
+};
+
 /** Three users that exercise Arabic, Latin and the D1 legacy month. */
 const USERS = [
   makeUserView({ uid: 'uid-a', name: 'أحمد。社会', employeeId: 'EMP-001', role: 'admin', status: 'approved' }),
@@ -291,15 +302,29 @@ describe('Stage 9 requirement 16: the edit UI exposes only permitted fields', ()
     assert.equal((payloads[1] ?? {})['exception'], 'grant');
   });
 
-  it('disables the edit controls for a non-manager target, without pretending that is the authority', async () => {
+  it('enables user administration for an ADMINISTRATOR even on an employee target', async () => {
     const harness = await openUsersPage();
 
-    // The TARGET user is an employee, so the controls are disabled. This is
-    // usability only: the Stage 9 emulator suite proves the server refuses anyway.
+    // The signed-in role decides, never the target's: an admin must be able to
+    // rename and approve an employee.
     harness.openUserDialog('uid-b');
 
+    assert.equal(harness.element('user-save').disabled, false);
+    assert.equal(harness.element('user-approve').disabled, false);
+  });
+
+  it('disables user administration for an ASSISTANT session, without pretending that is the authority', async () => {
+    const harness = await openUsersPage({ stateOnStartup: ASSISTANT });
+
+    harness.openUserDialog('uid-b');
+
+    // Usability only: the Stage 9 emulator suite proves the Rules refuse the
+    // write whatever the renderer shows.
     assert.equal(harness.element('user-save').disabled, true);
     assert.equal(harness.element('user-approve').disabled, true);
+    assert.equal(harness.element('user-reject').disabled, true);
+    assert.equal(harness.element('user-grant-exception').disabled, true);
+    assert.equal(harness.element('user-revoke-exception').disabled, true);
   });
 });
 

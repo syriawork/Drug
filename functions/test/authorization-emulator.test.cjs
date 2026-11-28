@@ -277,11 +277,21 @@ describe('authorizationProbe against the local Auth, Firestore, and Functions em
   it('applies a role change on the next callable request', async () => {
     const user = users.get('approved-employee');
     await expectCallableError('administrator', user, 'PERMISSION_DENIED');
+    // Assistant is a MANAGER, not an administrator: user-account administration
+    // stays reserved for `admin` (owner decision).
     await writeProfile(user, {
       uid: user.uid,
       name: 'Stage 34C emulator fixture',
       employeeId: 'STAGE34C',
       role: 'assistant',
+      status: 'approved',
+    });
+    await expectCallableError('administrator', user, 'PERMISSION_DENIED');
+    await writeProfile(user, {
+      uid: user.uid,
+      name: 'Stage 34C emulator fixture',
+      employeeId: 'STAGE34C',
+      role: 'admin',
       status: 'approved',
     });
     await expectGranted('administrator', user);

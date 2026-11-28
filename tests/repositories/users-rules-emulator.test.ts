@@ -6,8 +6,9 @@
  * five distinct writes and one reader:
  *
  *   1. an admin can rename, approve, reject, grant and revoke
- *   2. an ASSISTANT can do the same - firestore.rules defines isAdmin() as
- *      admin OR assistant, so treating them differently would be a bug
+ *   2. an ASSISTANT is refused every one of them - the owner decision reserves
+ *      user-account administration for `admin` and keeps an assistant's
+ *      permissions operational only
  *   3. an employee is refused EVERY one of them, with the document unchanged
  *   4. a masked write does not erase the `lastOrder*` summary
  *   5. the denial is produced by the RULES, not by the client
@@ -26,6 +27,7 @@ import { describe, it } from 'node:test';
 
 import { DomainError } from '../../electron/domain/errors';
 import { FirestoreTimestamp } from '../../electron/services/firestore-codec';
+import { FirestoreRestError } from '../../electron/services/firestore-rest';
 import { FirestoreUsersRepository } from '../../electron/repositories/firestore/users-repository';
 import {
   DEMO_PASSWORD,
@@ -119,6 +121,15 @@ describe('Stage 9 users on the REAL Firestore Rules (isolated suite)', async () 
   const adminUsers = new FirestoreUsersRepository({ client: admin.client });
   const assistantUsers = new FirestoreUsersRepository({ client: assistant.client });
   const employeeUsers = new FirestoreUsersRepository({ client: employee.client });
+
+  /** Asserts a raw REST write was refused by the Rules with HTTP 403. */
+  async function expectRulesDenied(operation: Promise<unknown>): Promise<void> {
+    await assert.rejects(operation, (error: unknown) => {
+      assert.ok(error instanceof FirestoreRestError, `expected a Rules denial, got ${String(error)}`);
+      assert.equal(error.httpStatus, 403);
+      return true;
+    });
+  }
 it('an admin CAN rename, and the order summary is NOT erased', async () => {
     await seedTarget();
 
@@ -150,20 +161,125 @@ it('an admin CAN rename, and the order summary is NOT erased', async () => {
     assert.equal((await adminUsers.getUser(targetUid))?.hasException, false);
   });
 
-  it('an ASSISTANT can do the same, because isAdmin() covers both roles', async () => {
+  it('an ASSISTANT is refused EVERY administrative user write', async () => {
     await seedTarget();
 
-    // firestore.rules defines isAdmin() as `role == 'admin' || role ==
-    // 'assistant'`. A client that treated them differently would be wrong.
-    await assistantUsers.renameUser(targetUid, 'Renamed by assistant');
-    await assistantUsers.approveUser(targetUid);
-    await assistantUsers.grantSingleOrderException(targetUid);
+    // The owner decision separates the roles: `admin` owns user-account
+    // administration, an assistant keeps its operational pages only. The SAME
+    // repository an admin uses is refused here, and the refusal is the Rules'.
+    const attempts: readonly (readonly [string, () => Promise<void>])[] = [
+      ['renameUser', () => assistantUsers.renameUser(targetUid, 'Renamed by assistant')],
+      ['approveUser', () => assistantUsers.approveUser(targetUid)],
+      ['rejectUser', () => assistantUsers.rejectUser(targetUid)],
+      ['grantSingleOrderException', () => assistantUsers.grantSingleOrderException(targetUid)],
+      ['revokeSingleOrderException', () => assistantUsers.revokeSingleOrderException(targetUid)],
+    ];
 
-    const read = await assistantUsers.getUser(targetUid);
-    assert.equal(read?.name, 'Renamed by assistant');
-    assert.equal(read?.status, 'approved');
-    assert.equal(read?.hasException, true);
-    assert.equal(read?.lastOrderId, 'stage9-order-1', 'the summary survives an assistant write too');
+    for (const [label, attempt] of attempts) {
+      await assert.rejects(attempt, (error: unknown) => {
+        assert.ok(error instanceof DomainError, `${label} must raise a DomainError`);
+        assert.equal(error.kind, 'NOT_AUTHORIZED', `${label} must be refused as NOT_AUTHORIZED`);
+        return true;
+      });
+    }
+
+    const read = await adminUsers.getUser(targetUid);
+    assert.equal(read?.name, 'Target');
+    assert.equal(read?.status, 'pending');
+    assert.equal(read?.hasException, false);
+  });
+
+  it('an ASSISTANT CANNOT change its OWN role or status', async () => {
+    await expectRulesDenied(assistant.client.patchDocument(
+      `users/${assistantUid}`,
+      { role: 'admin' },
+      { updateMaskPaths: ['role'] },
+    ));
+    await expectRulesDenied(assistant.client.patchDocument(
+      `users/${assistantUid}`,
+      { status: 'rejected' },
+      { updateMaskPaths: ['status'] },
+    ));
+
+    const own = await adminUsers.getUser(assistantUid);
+    assert.equal(own?.role, 'assistant');
+    assert.equal(own?.status, 'approved');
+  });
+
+  it('an ASSISTANT CANNOT change another user\'s role or status', async () => {
+    await seedTarget();
+
+    await expectRulesDenied(assistant.client.patchDocument(
+      `users/${targetUid}`,
+      { role: 'admin' },
+      { updateMaskPaths: ['role'] },
+    ));
+    await expectRulesDenied(assistant.client.patchDocument(
+      `users/${targetUid}`,
+      { status: 'approved' },
+      { updateMaskPaths: ['status'] },
+    ));
+
+    const read = await adminUsers.getUser(targetUid);
+    assert.equal(read?.role, 'employee');
+    assert.equal(read?.status, 'pending');
+  });
+
+  it('an ASSISTANT CANNOT promote, demote, reject or delete an ADMINISTRATOR', async () => {
+    await expectRulesDenied(assistant.client.patchDocument(
+      `users/${adminUid}`,
+      { role: 'assistant' },
+      { updateMaskPaths: ['role'] },
+    ));
+    await expectRulesDenied(assistant.client.patchDocument(
+      `users/${adminUid}`,
+      { status: 'rejected' },
+      { updateMaskPaths: ['status'] },
+    ));
+    const deletion = await harness.rawRequest(`users/${adminUid}`, { method: 'DELETE', token: assistant.idToken });
+    assert.ok(
+      deletion.status === 403,
+      `an assistant must not delete an administrator (HTTP ${deletion.status})`,
+    );
+
+    const admin = await adminUsers.getUser(adminUid);
+    assert.equal(admin?.role, 'admin');
+    assert.equal(admin?.status, 'approved');
+  });
+
+  it('an ASSISTANT CANNOT delete another user', async () => {
+    await seedTarget();
+
+    const deletion = await harness.rawRequest(`users/${targetUid}`, { method: 'DELETE', token: assistant.idToken });
+    assert.ok(deletion.status === 403, `an assistant delete must be refused (HTTP ${deletion.status})`);
+    assert.notEqual(await adminUsers.getUser(targetUid), null);
+  });
+
+  it('an ADMIN CAN promote, demote, reject and delete a user', async () => {
+    await seedTarget();
+
+    await admin.client.patchDocument(`users/${targetUid}`, { role: 'assistant' }, { updateMaskPaths: ['role'] });
+    assert.equal((await adminUsers.getUser(targetUid))?.role, 'assistant');
+
+    await admin.client.patchDocument(`users/${targetUid}`, { role: 'admin' }, { updateMaskPaths: ['role'] });
+    assert.equal((await adminUsers.getUser(targetUid))?.role, 'admin');
+
+    await admin.client.patchDocument(`users/${targetUid}`, { role: 'employee' }, { updateMaskPaths: ['role'] });
+    assert.equal((await adminUsers.getUser(targetUid))?.role, 'employee');
+
+    await adminUsers.rejectUser(targetUid);
+    assert.equal((await adminUsers.getUser(targetUid))?.status, 'rejected');
+
+    await seedTarget();
+    const deletion = await harness.rawRequest(`users/${targetUid}`, { method: 'DELETE', token: admin.idToken });
+    assert.equal(deletion.status, 200, `an admin delete must be permitted (HTTP ${deletion.status})`);
+    assert.equal(await adminUsers.getUser(targetUid), null);
+    await seedTarget();
+  });
+
+  it('an ASSISTANT keeps READ access to the directory', async () => {
+    const all = await assistantUsers.listAllUsers();
+    assert.ok(all.length >= 3, 'reading is not user administration and stays available');
   });
 
   it('an ASSISTANT CAN list every user', async () => {

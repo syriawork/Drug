@@ -415,7 +415,7 @@ describe('Stage 12 requirement 16: the history page reaches the backend only thr
     }
   });
 
-  it('reaches the orders module ONLY through list and the Stage 11 write', () => {
+  it('reaches the order-request and order operations only through a fixed allowlist', () => {
     const code = readCode(join('src', 'renderer', 'renderer.ts'));
 
     // `readCode` lower-cases, so the extracted operations are lower-case too.
@@ -427,6 +427,8 @@ describe('Stage 12 requirement 16: the history page reaches the backend only thr
       'orderrequests.list',
       'orderrequests.get',
       'orderrequests.submit',
+      'orderrequests.listunresolved',
+      'orderrequests.resume',
       'orders.process',
       'orders.list',
       'orders.loadmore',
@@ -439,6 +441,28 @@ describe('Stage 12 requirement 16: the history page reaches the backend only thr
       }
     }
     assert.equal(used.includes('orders.list'), true, 'the history read must be used');
+  });
+
+  it('calls the recovery operations before the history module is entered', () => {
+    const code = readCode(join('src', 'renderer', 'renderer.ts'));
+    const historyIndex = code.indexOf('function loadorderhistory');
+
+    assert.notEqual(historyIndex, -1, 'the history loader must exist');
+    // `resume` re-drives a durable submission, so it belongs to the recovery
+    // panel - which is rendered before the history module - and not to the
+    // read-only history page. The anchor is the FUNCTION BOUNDARY, not a line
+    // number: the guard keeps meaning while the file grows above it.
+    for (const operation of ['api.orderrequests.listunresolved(', 'api.orderrequests.resume(']) {
+      let index = code.indexOf(operation);
+      assert.notEqual(index, -1, `${operation} must be used by the recovery panel`);
+      while (index !== -1) {
+        assert.ok(
+          index < historyIndex,
+          `${operation} must not be reachable from the history module (offset ${index} >= ${historyIndex})`,
+        );
+        index = code.indexOf(operation, index + operation.length);
+      }
+    }
   });
 });
 describe('Stage 12 requirement 17: the history page holds no write and no Stage 6 algorithm', () => {

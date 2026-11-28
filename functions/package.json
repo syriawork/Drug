@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test test/authorization.test.cjs",
+    "test": "npm run build && node --test test/authorization.test.cjs test/profile-creation.test.cjs",
     "test:emulator": "node ../emulator-lab/scripts/run-functions-authorization-tests.mjs"
   },
   "dependencies": {

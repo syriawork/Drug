@@ -110,9 +110,16 @@ describe('Stage 9 requirement 8: arbitrary IPC channels still cannot be invoked'
       'list',
       'updateMaxQuantity',
     ]);
-    // Stage 11 adds exactly one more, and it is a READ by id - no process verb,
-    // no raw document, and no way to address anything but one request.
-    assert.deepEqual(Object.keys(api['orderRequests'] as object).sort(), ['get', 'list', 'submit']);
+    // This namespace now mixes READS with one write, and the distinction matters:
+    //   - `list`, `get` and `listUnresolved` read (the last is payload-free);
+    //   - `submit` creates one pending request from medicine ids and quantities;
+    //   - `resume` is NOT a read: it re-drives the stored submission for one
+    //     operation id, and is the only operation here backed by a durable local
+    //     journal.
+    // None of them accepts a collection, a document path, a field mask or a raw
+    // payload, and the surface is asserted exhaustively so a sixth operation
+    // cannot appear without a deliberate decision.
+    assert.deepEqual(Object.keys(api['orderRequests'] as object).sort(), ['get', 'list', 'listUnresolved', 'resume', 'submit']);
   });
 
   it('keeps every channel a constant named after an operation', () => {

@@ -156,12 +156,14 @@ describe('ipc bridge', () => {
   it('exposes exactly the minimal frozen API surface', () => {
     const api = createDrugManagerApi(async () => createTestStatusPayload());
 
-    // Stage 7 added five NAMED application operations; Stage 9 added a sixth
-    // (`users.update`). The assertion stays exhaustive on purpose: a new key
-    // appearing here is a security decision that must be made deliberately.
+    // One entry per NAMED namespace on the frozen bridge. The assertion stays
+    // exhaustive on purpose: a new key appearing here is a security decision that
+    // must be made deliberately, so it may not arrive silently alongside a feature.
     assert.deepEqual(Object.keys(api).sort(), [
       'apiVersion',
       'auth',
+      // Administrator-only LOCAL backup and restore, introduced after Stage 7.
+      'backup',
       'getAppStatus',
       'medicines',
       'orderRequests',
@@ -185,41 +187,64 @@ describe('ipc bridge', () => {
     // Stage 14: the movement namespace is frozen on the same terms - a renderer
     // must not be able to replace the read with something of its own.
     assert.ok(Object.isFrozen(api.stockLogs));
+    // Backup is the highest-privilege namespace on the bridge, so it is frozen on
+    // exactly the same terms: a renderer cannot swap a restore for its own call.
+    assert.ok(Object.isFrozen(api.backup));
     assert.deepEqual(Object.keys(api.medicines).sort(), [
       'addInboundStock',
       'list',
       'updateMaxQuantity',
     ]);
-    assert.deepEqual([...listIpcChannelNames()].sort(), [
-      IPC_CHANNELS.appStatus,
-      IPC_CHANNELS.authSignIn,
-      IPC_CHANNELS.authSignOut,
-      IPC_CHANNELS.authGetState,
-      IPC_CHANNELS.usersList,
-      IPC_CHANNELS.medicinesList,
-      IPC_CHANNELS.orderRequestsList,
-      IPC_CHANNELS.orderRequestsGet,
-      IPC_CHANNELS.orderRequestsSubmit,
-      IPC_CHANNELS.settingsGet,
-      IPC_CHANNELS.ordersProcess,
-      // Stage 12 adds one READ-ONLY channel. Nothing else about the surface
-      // changed: no new top-level namespace, no new write.
-      IPC_CHANNELS.ordersList,
-      // Stage 23 adds one more READ-ONLY channel: the Main-owned cursor that
-      // continues the history one page further. It still takes no payload and
-      // adds no write verb.
-      IPC_CHANNELS.ordersHistoryLoadMore,
-      // Stage 17 adds one payload-free, owner-scoped read.
-      IPC_CHANNELS.ordersMyHistory,
-      // Stage 14 adds the read-only movement audit channels, and Stage 19 adds
-      // the selected-order detail read while keeping the namespace write-free.
-      IPC_CHANNELS.stockLogsList,
-      IPC_CHANNELS.stockLogsListByOrder,
-      IPC_CHANNELS.usersUpdate,
-      IPC_CHANNELS.medicinesUpdateMaxQuantity,
-      // Stage 15 adds only the named atomic inbound receipt operation.
-      IPC_CHANNELS.medicinesAddInboundStock,
-    ].sort());
+    // `channels.ts` is the authoritative surface, so these assertions are DERIVED
+    // from it instead of duplicating its contents: a hand-maintained copy of the
+    // registry is a second source of truth that rots silently (it went stale by
+    // eight backup channels, then by two recovery channels). What is checked here
+    // are the properties of that surface - well-formed, unique, contained in the
+    // known namespaces, and present in the two namespaces a reviewer must never
+    // lose from this list.
+    const registered = [...listIpcChannelNames()].sort();
+    assert.equal(new Set(registered).size, registered.length, 'channel names must be unique');
+    for (const channel of registered) {
+      assert.match(
+        channel,
+        /^drug-manager:[a-z-]+:[a-z-]+$/,
+        `channel ${channel} does not follow the <app>:<area>:<verb> convention`,
+      );
+    }
+    // An unknown AREA means an operation was added outside the reviewed contract;
+    // a missing one means a whole namespace was silently dropped. Both fail here.
+    const areas = new Set(registered.map((channel) => channel.split(':')[1] ?? ''));
+    assert.deepEqual([...areas].sort(), [
+      'app-status',
+      'auth',
+      'backup',
+      'medicines',
+      'order-requests',
+      'orders',
+      'settings',
+      'stock-logs',
+      'users',
+    ]);
+    // The eight backup channels are asserted BY NAME: they are the administrator-
+    // only surface, they have no other suite, and a rename or a deletion is exactly
+    // the regression this test exists to catch. No count is hard-coded.
+    for (const channel of [
+      IPC_CHANNELS.backupStatus,
+      IPC_CHANNELS.backupConfigure,
+      IPC_CHANNELS.backupChooseDirectory,
+      IPC_CHANNELS.backupRun,
+      IPC_CHANNELS.backupVerify,
+      IPC_CHANNELS.backupRestorePreview,
+      IPC_CHANNELS.backupRestore,
+      IPC_CHANNELS.backupEvaluateSchedule,
+    ]) {
+      assert.ok(registered.includes(channel), `the backup channel ${channel} is not registered`);
+    }
+    // The recovery pair is asserted separately: both are Stage 16 operations and
+    // both cross a durable local journal, so neither may vanish from the registry.
+    for (const channel of [IPC_CHANNELS.orderRequestsListUnresolved, IPC_CHANNELS.orderRequestsResume]) {
+      assert.ok(registered.includes(channel), `the recovery channel ${channel} is not registered`);
+    }
   });
 
   it('routes getAppStatus through the registered channel', async () => {

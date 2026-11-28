@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { DomainError } from '../../electron/domain/errors';
 import { mapNewUserProfile, mapUserAdministrativeUpdate } from '../../electron/repositories/firestore/mappers/user-mapper';
 import { mapNewMedicine } from '../../electron/repositories/firestore/mappers/medicine-mapper';
 import {
@@ -89,9 +90,86 @@ describe('Stage 5B/B: order request creation payload', () => {
     assert.equal(mapNewOrderRequest({ uid: 'u1', items }).kind, 'create');
   });
 
-  it('copies the item lines verbatim (the rules never validate their shape)', () => {
+  it('copies the item lines verbatim once they pass the trusted-boundary validation', () => {
     const { data } = mapNewOrderRequest({ uid: 'u1', items });
     assert.deepEqual(data['items'], items);
+  });
+
+  it('refuses an EMPTY item list before any request is built (D4)', () => {
+    assert.throws(
+      () => mapNewOrderRequest({ uid: 'u1', items: [] }),
+      (error: unknown) => error instanceof DomainError && error.kind === 'INVALID_INPUT',
+    );
+  });
+
+  it('refuses more than five raw lines before any request is built (D4)', () => {
+    const six = Array.from({ length: 6 }, (_, index) => ({
+      medicineId: `m${index}`, medicineName: 'دواء', quantity: 1,
+    }));
+    assert.throws(
+      () => mapNewOrderRequest({ uid: 'u1', items: six }),
+      (error: unknown) => error instanceof DomainError && error.kind === 'INVALID_INPUT',
+    );
+  });
+
+  it('refuses a non-positive, fractional or unsafe quantity (D4)', () => {
+    for (const quantity of [-500, 0, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => mapNewOrderRequest({
+          uid: 'u1',
+          items: [{ medicineId: 'm1', medicineName: 'دواء', quantity }],
+        }),
+        (error: unknown) => error instanceof DomainError && error.kind === 'INVALID_INPUT',
+        `quantity ${quantity} must be refused`,
+      );
+    }
+  });
+
+  it('refuses an invalid medicine identifier (D4)', () => {
+    for (const medicineId of ['', 'has space', 'a/b', 'x'.repeat(129)]) {
+      assert.throws(
+        () => mapNewOrderRequest({
+          uid: 'u1',
+          items: [{ medicineId, medicineName: 'دواء', quantity: 1 }],
+        }),
+        (error: unknown) => error instanceof DomainError && error.kind === 'INVALID_INPUT',
+        `medicineId ${JSON.stringify(medicineId)} must be refused`,
+      );
+    }
+  });
+
+  it('no longer refuses a quantity above 1,000,000 on its own', () => {
+    const { data } = mapNewOrderRequest({
+      uid: 'u1',
+      items: [{ medicineId: 'm1', medicineName: 'دواء', quantity: 1_000_001 }],
+    });
+    assert.deepEqual(data['items'], [
+      { medicineId: 'm1', medicineName: 'دواء', quantity: 1_000_001 },
+    ]);
+  });
+
+  it('no longer refuses a medicine name longer than 200 characters on its own', () => {
+    const longName = 'د'.repeat(201);
+    const { data } = mapNewOrderRequest({
+      uid: 'u1',
+      items: [{ medicineId: 'm1', medicineName: longName, quantity: 1 }],
+    });
+    assert.deepEqual(data['items'], [
+      { medicineId: 'm1', medicineName: longName, quantity: 1 },
+    ]);
+  });
+
+  it('still refuses a blank medicine name', () => {
+    for (const medicineName of ['', '   ']) {
+      assert.throws(
+        () => mapNewOrderRequest({
+          uid: 'u1',
+          items: [{ medicineId: 'm1', medicineName, quantity: 1 }],
+        }),
+        (error: unknown) => error instanceof DomainError && error.kind === 'INVALID_INPUT',
+        `medicineName ${JSON.stringify(medicineName)} must be refused`,
+      );
+    }
   });
 });
 

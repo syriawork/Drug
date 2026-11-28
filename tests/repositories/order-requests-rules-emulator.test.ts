@@ -480,7 +480,7 @@ describe('Stage 11 F on the emulator: the Android rules are unmodified', () => {
    * comparison in any way - the 64 characters must match exactly.
    */
   const ESTABLISHED_RULES_SHA256 =
-    '1FA3C6076BBA8DA4F0E10138B9E61E62257943C3C689B01964F4EAB402CDC63B';
+    '247135F671F53E09D3A34C3B6DC0F038F8865C9B5FF49B80CC6BAE28DE8F7FDA';
 
   function sha256Of(path: string): string {
     return createHash('sha256').update(readFileSync(path)).digest('hex').toUpperCase();
