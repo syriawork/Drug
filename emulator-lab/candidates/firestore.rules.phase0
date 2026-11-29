@@ -51,7 +51,19 @@ service cloud.firestore {
 
       // New users can create their own profile as 'employee' and 'pending'
       allow create: if isOwner(userId) &&
+        request.resource.data.keys().hasOnly([
+          'uid', 'name', 'employeeId', 'role', 'status', 'hasException'
+        ]) &&
+        request.resource.data.keys().hasAll([
+          'uid', 'name', 'employeeId', 'role', 'status', 'hasException'
+        ]) &&
         request.resource.data.uid == request.auth.uid &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 120 &&
+        request.resource.data.employeeId is string &&
+        request.resource.data.employeeId.size() > 0 &&
+        request.resource.data.employeeId.size() <= 64 &&
         request.resource.data.role == 'employee' &&
         request.resource.data.status == 'pending' &&
         request.resource.data.hasException == false;

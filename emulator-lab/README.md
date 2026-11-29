@@ -62,10 +62,10 @@ node --test dist/tests/firestore-rules-emulator.test.js
 
 | العنصر | القيمة |
 | --- | --- |
-| SHA-256 | `247135f671f53e09d3a34c3b6dc0f038f8865c9b5ff49b80cc6bae28de8f7fda` |
-| الحجم / الأسطر | 6 230 بايت / 146 سطرًا (CRLF) |
+| SHA-256 | `5d2c42178a52370bc87b752ff19b68021bbed9aa8ef614a7889dee0b753166d8` |
+| الحجم / الأسطر | 6 822 بايت / 158 سطرًا (CRLF) |
 | مسار نشر سطح المكتب | `emulator-lab/firestore.rules` (عبر `firebase.json` → `firestore.rules`) |
 | مسار نشر الأندرويد | `mobile/drug/firestore.rules` (عبر `firebase.json` → `firestore.rules`) |
-| خط الأساس المنشور حاليًا | `emulator-lab/fixtures/firestore.rules.deployed-2026-11-01` — `1fa3c607…` (لم يتغير) |
+| خط أساس تاريخي محفوظ للاختبارات | `emulator-lab/fixtures/firestore.rules.deployed-2026-11-01` — `1fa3c607…` |
 
-Phase 0 هو نص الإنتاج المنشور مع فصل الأدوار فقط: `isAdmin()` لـ `admin` وحدها، و`isManager()` للعمليات، مع السماح القديم بتسجيل الموظف لنفسه (`employee` / `pending` / `hasException == false`). لا يتضمن Phase 1 ولا Phase 2.
+في 2026-11-28، نشر Firebase CLI المرشح إلى `drug-ordering-system` بعد موافقة المالك. تحقّق CLI من تجميع القواعد وأعلن نجاح إطلاقها إلى `cloud.firestore`؛ SHA-256 للمرشح `5d2c4217…753166d8`. لم يُسترجع الإصدار المنشور لاحقًا عبر Rules API للتحقق بايتًا ببايت. نص Console الذي أرسله المالك قبل النشر لم يتضمن قيود حقول التسجيل؛ المرشح يضيف قائمة الحقول الستة والتحقق من نوع الاسم والرقم الوظيفي وطولهما، لكنه لا يضمن تفرّد الرقم الوظيفي ولا يتضمن Phase 1 أو Phase 2. لم تُجرَ اختبارات تسجيل أو طلبات على الإنتاج بعد النشر.

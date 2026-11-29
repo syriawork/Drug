@@ -1,8 +1,8 @@
 /**
  * Runs the Phase 0 rules suite TWICE against the REAL local emulators:
  *
- *   1. the frozen production ruleset  -> the red baseline (assistant escalation succeeds)
- *   2. the Phase 0 candidate          -> the fix (the same request is denied)
+ *   1. the frozen 2026-11-01 snapshot -> the historical red baseline
+ *   2. the Phase 0 candidate          -> the hardened rules under review
  *
  * and then runs the existing Stage 9 user-management suite against the candidate, because
  * that suite already encodes the owner decision this phase implements: an assistant is
@@ -57,7 +57,7 @@ function sha256(filePath) {
  */
 const runs = [
   {
-    label: 'RED BASELINE  deployed ruleset, assistant escalation must succeed',
+    label: 'HISTORICAL RED BASELINE  frozen 2026-11-01 ruleset',
     mode: 'deployed-baseline',
     configPath: deployedConfigPath,
     rulesPath: deployedRulesPath,
@@ -138,5 +138,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log('[phase0] all runs passed');
-console.log('[phase0]   deployed baseline: assistant account administration still ALLOWED (finding reproduced)');
-console.log('[phase0]   phase 0 candidate: assistant account administration DENIED, operations and admin unchanged');
+console.log('[phase0]   historical snapshot: assistant account escalation is allowed (finding reproduced for that version)');
+console.log('[phase0]   phase 0 candidate: assistant account administration denied; manager operations retained');

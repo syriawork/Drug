@@ -2,16 +2,17 @@
  * Phase 0 - the role split, proved against the REAL local Firebase emulators.
  *
  * WHAT THIS SUITE IS FOR
- * Production runs the ruleset in `emulator-lab/fixtures/firestore.rules.deployed-2026-11-01`
- * (hash `1fa3c607…`). Under it, `isAdmin()` accepts `admin` OR `assistant`, and the
- * `users` update rule has no field validation, so an assistant can promote itself to
- * `admin` with one PATCH. This suite is run TWICE, by
+ * The frozen production snapshot from 2026-11-01
+ * (`emulator-lab/fixtures/firestore.rules.deployed-2026-11-01`, hash `1fa3c607…`)
+ * allowed an assistant to promote itself to `admin` with one PATCH. The project owner
+ * supplied the current Cloud Console rules on 2026-11-28; those show the role split is
+ * already present in production, so this historical suite does NOT assert current live
+ * production behavior. It compares the frozen baseline and hardened candidate via
  * `emulator-lab/scripts/run-phase0-emulator-tests.mjs`:
  *
- *   PHASE0_RULES_MODE=deployed-baseline  the frozen production text. The exploit is
- *                                        EXPECTED TO SUCCEED - that is the red baseline,
- *                                        and it is what proves the finding is real.
- *   PHASE0_RULES_MODE=phase0             the candidate with the role split. The same
+ *   PHASE0_RULES_MODE=deployed-baseline  the frozen 2026-11-01 text. The escalation is
+ *                                        EXPECTED TO SUCCEED in this historical fixture.
+ *   PHASE0_RULES_MODE=phase0             the hardened candidate. The same
  *                                        requests are EXPECTED TO BE DENIED.
  *
  * Every assertion therefore states BOTH verdicts. A run is green only when the ruleset
@@ -43,7 +44,7 @@ import {
 
 const projectRoot = join(__dirname, '..', '..', '..');
 
-/** The frozen production ruleset: the red baseline. IMMUTABLE. */
+/** The frozen 2026-11-01 production snapshot: historical red baseline. IMMUTABLE. */
 const deployedRulesPath = join(
   projectRoot,
   'emulator-lab',
@@ -52,9 +53,9 @@ const deployedRulesPath = join(
 );
 const deployedRulesSha256 = '1fa3c6076bba8da4f0e10138b9e61e62257943c3c689b01964f4eab402cdc63b';
 
-/** The Phase 0 candidate: the deployed text plus the role split, and nothing else. */
+/** The candidate: the historical snapshot plus the role split and profile-create allowlist. */
 const phase0RulesPath = join(projectRoot, 'emulator-lab', 'candidates', 'firestore.rules.phase0');
-const phase0RulesSha256 = '247135f671f53e09d3a34c3b6dc0f038f8865c9b5ff49b80cc6bae28de8f7fda';
+const phase0RulesSha256 = '5d2c42178a52370bc87b752ff19b68021bbed9aa8ef614a7889dee0b753166d8';
 
 /**
  * The two REAL deployment paths. `firebase deploy --only firestore:rules` reads
@@ -71,9 +72,9 @@ const rawMode = process.env['PHASE0_RULES_MODE'];
 const MODE: Mode = rawMode === 'deployed-baseline' || rawMode === 'phase0' ? rawMode : 'invalid';
 
 /**
- * The candidate IS the deployed text with exactly these edits applied - no other
+ * The candidate IS the frozen historical text with exactly these edits applied - no other
  * character changed. Restating them here (rather than trusting the generated file)
- * makes "Phase 0 changed nothing else" a test, not a claim: if anyone edits a
+ * makes the Phase 0 delta a test, not a claim: if anyone edits a
  * permission, a validation or a commented-out line in the candidate, this fails.
  */
 const phase0Edits: readonly { readonly from: string; readonly to: string; readonly occurrences: number }[] = [
@@ -105,6 +106,35 @@ const phase0Edits: readonly { readonly from: string; readonly to: string; readon
       '      return hasUserDocument() &&',
       "             (getUserData().role == 'admin' || getUserData().role == 'assistant');",
       '    }',
+    ].join('\n'),
+  },
+  {
+    occurrences: 1,
+    from: [
+      '      allow create: if isOwner(userId) &&',
+      '        request.resource.data.uid == request.auth.uid &&',
+      "        request.resource.data.role == 'employee' &&",
+      "        request.resource.data.status == 'pending' &&",
+      '        request.resource.data.hasException == false;',
+    ].join('\n'),
+    to: [
+      '      allow create: if isOwner(userId) &&',
+      '        request.resource.data.keys().hasOnly([',
+      "          'uid', 'name', 'employeeId', 'role', 'status', 'hasException'",
+      '        ]) &&',
+      '        request.resource.data.keys().hasAll([',
+      "          'uid', 'name', 'employeeId', 'role', 'status', 'hasException'",
+      '        ]) &&',
+      '        request.resource.data.uid == request.auth.uid &&',
+      '        request.resource.data.name is string &&',
+      '        request.resource.data.name.size() > 0 &&',
+      '        request.resource.data.name.size() <= 120 &&',
+      '        request.resource.data.employeeId is string &&',
+      '        request.resource.data.employeeId.size() > 0 &&',
+      '        request.resource.data.employeeId.size() <= 64 &&',
+      "        request.resource.data.role == 'employee' &&",
+      "        request.resource.data.status == 'pending' &&",
+      '        request.resource.data.hasException == false;',
     ].join('\n'),
   },
   {
@@ -447,7 +477,7 @@ describe('Phase 0 role split against the REAL Firestore Rules', async () => {
       }
     });
 
-    it('freezes the deployed ruleset byte-for-byte (the red baseline)', () => {
+    it('freezes the historical production snapshot byte-for-byte (the red baseline)', () => {
       assert.equal(sha256OfFile(deployedRulesPath), deployedRulesSha256);
       assert.notEqual(sha256OfFile(deployedRulesPath), phase0RulesSha256, 'the baseline must not become the candidate');
       const text = readFileSync(deployedRulesPath, 'utf8');
@@ -492,7 +522,7 @@ describe('Phase 0 role split against the REAL Firestore Rules', async () => {
       );
     });
 
-    it('derives the candidate from the deployed text with exactly the documented edits', () => {
+    it('derives the candidate from the historical snapshot with exactly the documented edits', () => {
       // Compare on LF so the assertion is about CONTENT; line endings are checked
       // separately below, and the byte hashes pin the files themselves.
       const deployedText = readFileSync(deployedRulesPath, 'utf8').replace(/\r\n/g, '\n');
@@ -500,7 +530,7 @@ describe('Phase 0 role split against the REAL Firestore Rules', async () => {
       assert.equal(
         candidateText,
         applyPhase0Edits(deployedText),
-        'the Phase 0 candidate must be the deployed ruleset plus the role split and nothing else',
+        'the Phase 0 candidate must add only the role split and profile-create allowlist',
       );
       assert.equal(sha256OfFile(phase0RulesPath), phase0RulesSha256);
 
@@ -879,7 +909,7 @@ describe('Phase 0 role split against the REAL Firestore Rules', async () => {
       );
     });
 
-    it('keeps self-registration open exactly as deployed', async () => {
+    it('allows only the exact pending employee profile shape for self-registration', async () => {
       await expectVerdict(
         'unprofiled account POST users/{self} employee/pending',
         fresh.client.createDocument(
@@ -892,6 +922,90 @@ describe('Phase 0 role split against the REAL Firestore Rules', async () => {
       const stored = await harness.readAsEmulatorOwner(`users/${freshUid}`);
       assert.equal(stored?.['role'], 'employee');
       assert.equal(stored?.['status'], 'pending');
+      await harness.deleteDocument(`users/${freshUid}`);
+
+      await expectVerdict(
+        'unprofiled account POST users/{self} with an extra field',
+        fresh.client.createDocument(
+          'users',
+          {
+            uid: freshUid,
+            name: 'Fresh',
+            employeeId: 'EMP-900',
+            role: 'employee',
+            status: 'pending',
+            hasException: false,
+            isAdmin: true,
+          },
+          freshUid,
+        ),
+        { baseline: 'allowed', phase0: 'denied' },
+      );
+      await harness.deleteDocument(`users/${freshUid}`);
+
+      await expectVerdict(
+        'unprofiled account POST users/{self} without employeeId',
+        fresh.client.createDocument(
+          'users',
+          { uid: freshUid, name: 'Fresh', role: 'employee', status: 'pending', hasException: false },
+          freshUid,
+        ),
+        { baseline: 'allowed', phase0: 'denied' },
+      );
+      await harness.deleteDocument(`users/${freshUid}`);
+
+      await expectVerdict(
+        'unprofiled account POST users/{self} with an oversized name',
+        fresh.client.createDocument(
+          'users',
+          {
+            uid: freshUid,
+            name: 'N'.repeat(121),
+            employeeId: 'EMP-900',
+            role: 'employee',
+            status: 'pending',
+            hasException: false,
+          },
+          freshUid,
+        ),
+        { baseline: 'allowed', phase0: 'denied' },
+      );
+      await harness.deleteDocument(`users/${freshUid}`);
+
+      await expectVerdict(
+        'unprofiled account POST users/{self} with an oversized employeeId',
+        fresh.client.createDocument(
+          'users',
+          {
+            uid: freshUid,
+            name: 'Fresh',
+            employeeId: 'E'.repeat(65),
+            role: 'employee',
+            status: 'pending',
+            hasException: false,
+          },
+          freshUid,
+        ),
+        { baseline: 'allowed', phase0: 'denied' },
+      );
+      await harness.deleteDocument(`users/${freshUid}`);
+
+      await expectVerdict(
+        'unprofiled account POST users/{self} with a non-string name',
+        fresh.client.createDocument(
+          'users',
+          {
+            uid: freshUid,
+            name: 7,
+            employeeId: 'EMP-900',
+            role: 'employee',
+            status: 'pending',
+            hasException: false,
+          },
+          freshUid,
+        ),
+        { baseline: 'allowed', phase0: 'denied' },
+      );
       await harness.deleteDocument(`users/${freshUid}`);
     });
 

@@ -3,8 +3,8 @@
 ## `firestore.rules.deployed-2026-11-01`
 
 **IMMUTABLE. Never edit this file.** It is the byte-for-byte text of the ruleset production
-actually runs, kept so every rules change can be proved against a red baseline instead of an
-assumption.
+ran on 2026-11-01. It is retained as a historical red baseline; it is not the current production
+ruleset.
 
 | Property | Value |
 |---|---|
@@ -21,13 +21,30 @@ Provenance: retrieved from the Firebase Rules API during the read-only verificat
 The API text is CRLF; Git `HEAD` is the same content with CR removed. This file keeps the CRLF
 form, so its hash is the deployment identifier `1fa3c607…`.
 
-Because this baseline is what production enforces, a rule test that "must be denied" is expected
-to be **denied under the candidate and allowed here**. A baseline run that fails those
-expectations means the baseline was altered, not that the test is wrong.
+Because this historical baseline allowed the assistant escalation, a rule test that "must be
+denied" is expected to be **denied under the candidate and allowed here**. A baseline run that
+fails those expectations means the baseline was altered, not that the test is wrong.
 
 Loaded only by `emulator-lab/firebase.deployed-baseline.json`; the normal lab configuration
 (`emulator-lab/firebase.json`) is untouched and keeps using `emulator-lab/firestore.rules`.
 
-As of the Phase 0 cross-client deployment candidate, `emulator-lab/firestore.rules` and the
-Android project's `firestore.rules` both carry the Phase 0 text (SHA-256 `247135f6…`), and this
-baseline fixture is unchanged.
+`emulator-lab/firestore.rules` and the Android project's `firestore.rules` carry the Phase 0
+candidate. The Firebase CLI reported successfully releasing that candidate on 2026-11-28; the
+active release has not been read back through the Rules API.
+
+## `firestore.rules.deployed-2026-11-28`
+
+**PRE-DEPLOYMENT-CONSOLE-SNAPSHOT.** This text was pasted by the project owner from the Firebase
+Console on 2026-11-28 and saved locally before Phase 0 was released. It shows the role split in the
+displayed rules, but it was not retrieved byte-for-byte through the Firebase Rules API.
+
+| Property | Value |
+|---|---|
+| Date copied | 2026-11-28 |
+| Source | Project owner paste of Firebase Console text |
+| Bytes | 6 230 |
+| SHA-256 | `247135f671f53e09d3a34c3b6dc0f038f8865c9b5ff49b80cc6bae28de8f7fda` |
+
+The file is excluded from the frozen `deployed-2026-11-01` baseline. It records the owner's
+pre-deployment observation; it is not a verified copy of the active release or a byte-accurate
+rollback artifact.
